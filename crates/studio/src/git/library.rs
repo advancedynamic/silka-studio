@@ -484,7 +484,7 @@ impl Studio {
 
     /// Adds a folder to the list, or shows it when it is there already.
     pub fn add_library(&self, folder: PathBuf, address: Option<String>) {
-        let folder = fs::canonicalize(&folder).unwrap_or(folder);
+        let folder = dunce::canonicalize(&folder).unwrap_or(folder);
         let name = match &address {
             Some(address) => address
                 .trim_end_matches(['/', '\\'])

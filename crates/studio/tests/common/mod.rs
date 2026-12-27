@@ -45,7 +45,7 @@ pub fn fresh() -> PathBuf {
             .as_nanos()
     ));
     std::fs::create_dir_all(base.join("projects")).unwrap();
-    std::fs::canonicalize(base).unwrap()
+    dunce::canonicalize(base).unwrap()
 }
 
 pub fn places(base: &Path) -> Places {

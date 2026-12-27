@@ -19,6 +19,8 @@ studio-assistant.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 silka.workspace = true
+# Real paths without the `\\?\` of Windows, which Git and people do not know.
+dunce = "1"
 
 [dev-dependencies]
 silka = { workspace = true, features = ["testing"] }

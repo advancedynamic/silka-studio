@@ -143,7 +143,11 @@ impl Studio {
 pub(crate) fn text_or_file(typed: &str) -> Result<String, String> {
     let line = typed.trim().trim_matches(['"', '\'']);
     let is_place = !line.contains('\n')
-        && (line.starts_with('/') || line.starts_with("~/") || line.get(1..3) == Some(":\\"));
+        && (line.starts_with('/')
+            || line.starts_with("~/")
+            // A drive or a shared folder of Windows.
+            || line.get(1..3) == Some(":\\")
+            || line.starts_with("\\\\"));
     if !is_place {
         return Ok(typed.into());
     }
@@ -623,7 +627,9 @@ mod tests {
     #[test]
     fn a_place_is_read_and_a_text_is_not() {
         assert_eq!(text_or_file("name,city\na,b").unwrap(), "name,city\na,b");
-        assert!(text_or_file("/no/such/file.csv").is_err());
+        for place in ["/no/such.csv", r"Q:\no\such.csv", r"\\server\no\such.csv"] {
+            assert!(text_or_file(place).is_err(), "{place}");
+        }
         let file = std::env::temp_dir().join(format!("studio-sheet-{}.csv", std::process::id()));
         std::fs::write(&file, "name\nAna").unwrap();
         let place = format!("\"{}\"", file.display());

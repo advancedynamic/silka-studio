@@ -123,7 +123,7 @@ impl Git {
         }
         // With a relative or empty path Git would work in the folder the
         // Studio was started from.
-        let folder = std::fs::canonicalize(folder)
+        let folder = dunce::canonicalize(folder)
             .map_err(|_| GitError::say("The folder of the project is not there any more."))?;
         let mut git = Self {
             folder,

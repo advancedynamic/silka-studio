@@ -280,7 +280,7 @@ impl Studio {
     /// to do with that first.
     pub fn open(&self, folder: &Path) {
         // The same folder by another name would be another entry in the list.
-        let folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        let folder = dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
         match read_recovery(&recovery_file(&self.places.data, &folder)) {
             Some(recovery) => self.dialog.set(Some(Dialog::Restore(recovery))),
             None => self.open_saved(&folder),

@@ -131,7 +131,10 @@ pub fn private_folder(folder: &Path) -> io::Result<()> {
             // It belongs to somebody else, who could read and change what is
             // in it. Other errors come from disks that know no permissions.
             if let Err(error) = closed {
-                if error.kind() == io::ErrorKind::PermissionDenied {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) {
                     return Err(error);
                 }
             }

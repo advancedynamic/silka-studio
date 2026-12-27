@@ -229,6 +229,9 @@ pub fn zip_files(list: &[(String, &[u8], bool)]) -> Result<Vec<u8>, BuildError> 
         let options = SimpleFileOptions::default()
             .compression_method(method)
             .last_modified_time(time)
+            // Without this a `.zip` made on Windows loses the permissions, and a
+            // Mac does not start the application in it.
+            .system(zip::System::Unix)
             .unix_permissions(if *executable { 0o755 } else { 0o644 });
         zip.start_file(path.as_str(), options).map_err(failed)?;
         zip.write_all(bytes).map_err(|error| failed(error.into()))?;

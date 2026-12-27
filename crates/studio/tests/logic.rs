@@ -564,6 +564,11 @@ fn everything_in(folder: &std::path::Path) -> String {
         if path.is_dir() {
             all.push_str(&everything_in(&path));
         } else {
+            // On Windows the file that claims a preview cannot be read while
+            // it is claimed. It is always empty.
+            if cfg!(windows) && path.extension().is_some_and(|e| e == "lock") {
+                continue;
+            }
             all.push_str(&String::from_utf8_lossy(&std::fs::read(&path).unwrap()));
         }
     }
