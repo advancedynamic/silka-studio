@@ -12,9 +12,10 @@ workspace = true
 
 [dependencies]
 studio-model.workspace = true
+# The canvas draws with the runtime; until it does, nothing here uses it.
 studio-runtime.workspace = true
-studio-export.workspace = true
 studio-package.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 silka.workspace = true
 

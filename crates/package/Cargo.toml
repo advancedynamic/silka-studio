@@ -12,5 +12,18 @@ workspace = true
 
 [dependencies]
 studio-model.workspace = true
-serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+# The md5sums file inside a .deb; nothing depends on it for security.
+md-5 = "0.10"
+flate2 = "1.1"
+tar = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# rustls with aws-lc-rs, as in the player. The system's certificates are used,
+# so downloads also work behind the proxy of a company.
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
+dirs = "6"
+
+[dev-dependencies]
+pelite = "0.10"

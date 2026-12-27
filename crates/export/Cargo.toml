@@ -12,3 +12,8 @@ workspace = true
 
 [dependencies]
 studio-model.workspace = true
+# Reads the code this crate puts together, so that `format` can lay it out.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }
+serde_json.workspace = true

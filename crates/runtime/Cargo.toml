@@ -6,14 +6,24 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+default-run = "silka-player"
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "silka-player"
+path = "src/bin/silka-player.rs"
 
 [dependencies]
 studio-model.workspace = true
 serde_json.workspace = true
 silka.workspace = true
+# rustls with aws-lc-rs: the combination that builds for all six targets from
+# one Mac. The certificates of the computer are used, so a company with its own
+# authority works.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [dev-dependencies]
 silka = { workspace = true, features = ["testing"] }
