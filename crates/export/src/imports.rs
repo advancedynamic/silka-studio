@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Everything a generated file can use, by where it comes from. Names of the
 /// prelude of silka are under `silka::prelude`.
 const KNOWN: &[(&str, &[&str])] = &[
+    ("std::sync", &["Arc"]),
     (
         "silka::prelude",
         &[
@@ -145,13 +146,18 @@ const KNOWN: &[(&str, &[&str])] = &[
     ("crate::kit::kept", &["Remembered", "Shelf"]),
     ("crate::kit::memory", &["Memory"]),
     ("crate::kit::names", &["color_named", "icon_named"]),
+    ("crate::kit::oauth", &["OAuth"]),
     ("crate::kit::pictures", &["picture"]),
     ("crate::kit::place", &["Place"]),
     (
         "crate::kit::rest",
-        &["Parts", "Request", "path_part", "request"],
+        &["Parts", "Request", "SignInToken", "path_part", "request"],
     ),
     ("crate::kit::secrets", &["Secrets"]),
+    (
+        "crate::kit::server",
+        &["Engine", "Protection", "Server", "Servers", "TableName"],
+    ),
     ("crate::kit::session", &["Places", "Session"]),
     (
         "crate::kit::source",

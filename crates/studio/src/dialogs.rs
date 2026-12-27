@@ -41,6 +41,10 @@ pub enum Dialog {
     /// The folder of the project is not there any more.
     Lost,
     Build,
+    /// The service of the assistant.
+    Assistant,
+    /// A formula from a description.
+    Formula,
     /// Something of a part of the window with a module of its own, such as the
     /// settings of one web service. See [`Studio::open_panel`].
     Panel(Panel),
@@ -316,6 +320,39 @@ pub fn overlays(cx: &BuildCtx) -> Option<OverlayBuilder> {
                     .cancel("Cancel", move || a.close_dialog())
                     .confirm("Build", move || b.start_build()),
             }
+        }
+        Dialog::Assistant => {
+            let leave = s();
+            return Some(
+                dialog("Set up the assistant")
+                    .key("assistant")
+                    .width(460.0)
+                    .content(component("assistant setup", crate::assistant::setup))
+                    .cancel("Cancel", move || a.drop_setup())
+                    .confirm("Save", move || b.save_setup())
+                    .open(true)
+                    .on_dismiss(move || leave.drop_setup())
+                    .into(),
+            );
+        }
+        Dialog::Formula => {
+            let built = dialog("Write a formula")
+                .key("formula")
+                .width(440.0)
+                .content(component("formula", crate::assistant::formula_dialog))
+                .cancel("Cancel", move || a.close_formula());
+            let leave = s();
+            let built = if studio.has_formula() {
+                built.confirm("Use this formula", move || b.take_formula())
+            } else {
+                built
+            };
+            return Some(
+                built
+                    .open(true)
+                    .on_dismiss(move || leave.close_formula())
+                    .into(),
+            );
         }
         Dialog::Panel(panel) => dialog(panel.title)
             .key(panel.title)

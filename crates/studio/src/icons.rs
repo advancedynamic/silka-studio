@@ -94,7 +94,7 @@ fn kind_path(kind: &str) -> Option<String> {
             block(2.0, 3.0, 12.0, 1.5) + &block(2.0, 6.5, 12.0, 1.5) + &block(2.0, 10.0, 7.0, 1.5)
         }
         "badge" => field() + &block(4.0, 7.4, 8.0, L),
-        "link" => block(2.0, 5.0, 12.0, 1.5) + &block(2.0, 10.0, 12.0, 1.0),
+        "link" => frame(1.0, 5.0, 8.5, 6.0, L) + &frame(6.5, 5.0, 8.5, 6.0, L),
         "button" => block(1.0, 4.5, 14.0, 7.0),
         "icon_button" => {
             frame(2.0, 2.0, 12.0, 12.0, L) + &block(7.4, 5.0, L, 6.0) + &block(5.0, 7.4, 6.0, L)

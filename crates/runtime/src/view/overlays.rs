@@ -302,8 +302,8 @@ pub(crate) fn secrets_view(session: &Session, missing: &[MissingSecret]) -> View
     let mut parts: Vec<View> = vec![column([
         label_text("Before you start", FontToken::Title3, ColorToken::Label),
         label_text(
-            "This application needs the keys below. They are kept in the keychain of this \
-             computer and are sent only to the service they belong to.",
+            "This application needs what is below. It is kept in the keychain of this computer \
+             and is sent only to the service or database it belongs to.",
             FontToken::Callout,
             ColorToken::SecondaryLabel,
         ),
@@ -321,7 +321,7 @@ pub(crate) fn secrets_view(session: &Session, missing: &[MissingSecret]) -> View
                     text_field(typed.with(|all| all.get(index).cloned().unwrap_or_default()))
                         .key(format!("secret {index}"))
                         .label(&secret.name)
-                        .masked(true)
+                        .masked(!secret.is_user)
                         .min_height(height)
                         .on_change(move |text| {
                             typed.update(|all| {

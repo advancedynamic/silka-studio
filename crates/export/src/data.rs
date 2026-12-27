@@ -3,7 +3,8 @@
 use studio_model::formula::{parse_template, TemplatePart};
 use studio_model::source::{exposed_secrets, is_table_name};
 use studio_model::{
-    origin, DataSource, Header, HeaderValue, Method, Operation, Pagination, Purpose, RestSource,
+    origin, BodyKind, DataSource, DatabaseEngine, DatabaseQuery, DatabaseSource, DatabaseUser,
+    Encryption, Header, HeaderValue, Method, Operation, Pagination, Purpose, QueryItem, RestSource,
     SourceKind, Value, VariableKind,
 };
 
@@ -16,6 +17,8 @@ use crate::plan::{Plan, SourcePlan};
 pub struct DataCode {
     pub code: String,
     pub json: Option<String>,
+    /// Files of the project the module needs, and what they are.
+    pub assets: Vec<(String, &'static str)>,
 }
 
 struct Writer<'a> {
@@ -25,6 +28,7 @@ struct Writer<'a> {
 
 pub fn module<'a>(plan: &'a Plan<'a>, source: &'a SourcePlan<'a>) -> DataCode {
     let writer = Writer { plan, source };
+    let mut assets = Vec::new();
     let (head, functions, json) = match &source.source.kind {
         SourceKind::Rest(rest) => {
             let (head, functions) = writer.rest(rest);
@@ -34,12 +38,26 @@ pub fn module<'a>(plan: &'a Plan<'a>, source: &'a SourcePlan<'a>) -> DataCode {
             let (head, functions) = writer.table(&table.table);
             (head, functions, None)
         }
+        SourceKind::Database(base) => {
+            if let Encryption::ServerCertificate(file) = &base.encryption {
+                assets.push((file.clone(), "The certificate"));
+            }
+            let (head, functions) = writer.database(base);
+            (head, functions, None)
+        }
         SourceKind::Sample(_) => {
             let (functions, json) = writer.sample();
             (String::new(), functions, Some(json))
         }
     };
-    let (row_functions, others) = functions;
+    let (mut row_functions, others) = functions;
+    let used = used(plan, &format!("{row_functions}{others}"), &row_functions);
+    if !used.is_empty() {
+        row_functions = format!(
+            "\nfn used(app: App) -> Vec<Value> {{\nvec![{}]\n}}\n{row_functions}",
+            used.join(", ")
+        );
+    }
     let code = format!(
         "\n{head}{}\nimpl Row for {} {{\nconst KEY: &'static str = {};\n\
          fn key(&self) -> Value {{\n{}\n}}\n{row_functions}}}\n{others}",
@@ -48,7 +66,7 @@ pub fn module<'a>(plan: &'a Plan<'a>, source: &'a SourcePlan<'a>) -> DataCode {
         quoted(&source.source.key_field),
         writer.key(),
     );
-    DataCode { code, json }
+    DataCode { code, json, assets }
 }
 
 impl<'a> Writer<'a> {
@@ -157,6 +175,177 @@ impl<'a> Writer<'a> {
             ),
         ];
         (head, (functions.concat(), String::new()))
+    }
+
+    // A table or a query of a database server
+
+    fn database(&self, base: &DatabaseSource) -> (String, (String, String)) {
+        let source = self.source.source;
+        let user = match &base.user {
+            DatabaseUser::Fixed(user) => user.trim(),
+            DatabaseUser::AskEachPerson => "",
+        };
+        let protection = match &base.encryption {
+            Encryption::Verified => "Protection::Trusted".to_string(),
+            Encryption::Off => "Protection::Open".to_string(),
+            Encryption::ServerCertificate(file) => format!(
+                "Protection::Certificate(include_bytes!({}))",
+                quoted(&format!("../../{file}"))
+            ),
+        };
+        let engine = match base.engine {
+            DatabaseEngine::Postgres => "Postgres",
+            DatabaseEngine::MySql => "MySql",
+            DatabaseEngine::SqlServer => "SqlServer",
+        };
+        let host = base.host.trim();
+        let database = base.database.trim();
+        let mut head = format!(
+            "const SERVER: Server = Server {{\nengine: Engine::{engine},\nhost: {},\nport: {},\n\
+             database: {},\nuser: {},\npassword: {},\ntitle: {},\nprotection: {protection},\n}};\n\n",
+            quoted(host.trim_start_matches('[').trim_end_matches(']')),
+            base.port_or_usual(),
+            quoted(database),
+            quoted(user),
+            quoted(base.password.trim()),
+            quoted(&format!("the database {database} on {host}")),
+        );
+        let mut functions = String::new();
+        let mut others = String::new();
+        if !base.table.trim().is_empty() {
+            head.push_str(&format!(
+                "const TABLE: TableName = TableName {{\nschema: {},\nname: {},\nkey: {},\n}};\n\n",
+                quoted(base.schema.trim()),
+                quoted(&base.table),
+                quoted(&source.key_field)
+            ));
+            functions.push_str(
+                "\nasync fn list(app: App) -> Result<Vec<Value>> {\n\
+                 SERVER.list(app, TABLE).await\n}\n",
+            );
+            if !base.read_only {
+                let others = self.others(base);
+                let work = |start: &str, call: &str| match others.is_empty() {
+                    true => format!("\nasync fn {start} {{\n{call}.await\n}}\n"),
+                    false => format!(
+                        "\nasync fn {start} {{\nlet result = {call}.await?;\n{others}\
+                         Ok(result)\n}}\n"
+                    ),
+                };
+                functions.push_str(&work(
+                    "create(app: App, record: Value) -> Result<Value>",
+                    "SERVER.create(app, TABLE, record)",
+                ));
+                if !source.key_field.is_empty() {
+                    functions.push_str(&work(
+                        "update(app: App, key: Value, changes: Value) -> Result<Value>",
+                        "SERVER.update(app, TABLE, key, changes)",
+                    ));
+                    let delete = work(
+                        "delete(app: App, key: Value) -> Result",
+                        "SERVER.delete(app, TABLE, key)",
+                    );
+                    functions.push_str(
+                        &delete
+                            .replace("let result = ", "")
+                            .replace("Ok(result)", "Ok(())"),
+                    );
+                }
+            }
+        } else if let Some(query) = base.list_query() {
+            let env = Env {
+                input: Some(Code::new("Value::record()", Ty::Rec)),
+                ..Env::new(self.plan)
+            };
+            functions.push_str(&format!(
+                "\nasync fn list(app: App) -> Result<Vec<Value>> {{\n{}\
+                 SERVER.query(app, SQL, values).await\n}}\n",
+                self.values(&env, query)
+            ));
+        } else {
+            functions.push_str(&format!(
+                "\nasync fn list(_app: App) -> Result<Vec<Value>> {{\nformula::problem({})\n}}\n",
+                quoted("There is no table and no query that gives the rows.")
+            ));
+        }
+        let list = base.list_query();
+        for query in &base.queries {
+            let listing = list.is_some_and(|list| std::ptr::eq(list, query));
+            if !listing || self.plan.is_called(self.source, &query.name) {
+                others.push_str(&self.query(base, query));
+            }
+        }
+        (head, (functions, others))
+    }
+
+    /// The SQL and the values of a query, as statements.
+    fn values(&self, env: &Env<'a>, query: &DatabaseQuery) -> String {
+        let mut values = String::new();
+        for parameter in &query.parameters {
+            let value = self.lowered(env.value(&parameter.value, true), &query.name);
+            values.push_str(&format!(
+                "({}.into(), {}),\n",
+                quoted(&parameter.name),
+                value.value()
+            ));
+        }
+        let sql = quoted(&query.sql);
+        format!("const SQL: &str = {sql};\nlet values = vec![{values}];\n").replace("), \n", "),\n")
+    }
+
+    fn query(&self, base: &DatabaseSource, query: &DatabaseQuery) -> String {
+        let name = &self.source.operations[&query.name];
+        let env = Env {
+            input: Some(Code::place("input", Ty::Rec)),
+            ..Env::new(self.plan)
+        };
+        let values = self.values(&env, query);
+        let title = query.name.replace(['\n', '\r'], " ");
+        let doc = comment("///", &title);
+        let changes = query.changes_data && !base.read_only;
+        let end = if query.changes_data && base.read_only {
+            // The settings say that this application only reads.
+            format!(
+                "formula::problem({})",
+                quoted("This database can only be read.")
+            )
+        } else if changes {
+            let own = format!("app.data.{}.refresh(app).await;\n", self.source.ident);
+            format!(
+                "let result = SERVER.change(app, SQL, values).await?;\n{own}{}Ok(result)",
+                self.others(base)
+            )
+        } else {
+            "Ok(SERVER.query(app, SQL, values).await?.into())".to_string()
+        };
+        if query.changes_data && base.read_only {
+            return format!(
+                "\n{doc}pub async fn {name}(_app: App, _input: Value) -> Result<Value> {{\n{end}\n}}\n"
+            );
+        }
+        let input = if mentions(&values, "input") {
+            "input"
+        } else {
+            "_input"
+        };
+        format!(
+            "\n{doc}pub async fn {name}(app: App, {input}: Value) -> Result<Value> {{\n{values}{end}\n}}\n"
+        )
+    }
+
+    /// Loads the other tables of the same database again: a change may have
+    /// touched them as well.
+    fn others(&self, base: &DatabaseSource) -> String {
+        self.plan
+            .sources
+            .iter()
+            .filter(|other| !std::ptr::eq(*other, self.source))
+            .filter(|other| {
+                matches!(&other.source.kind, SourceKind::Database(other)
+                    if other.address() == base.address())
+            })
+            .map(|other| format!("app.data.{}.refresh(app).await;\n", other.ident))
+            .collect()
     }
 
     // Rows that are part of the project
@@ -433,6 +622,7 @@ impl<'a> Writer<'a> {
     /// The statements that make the request. The last one is `let request`.
     fn request(&self, env: &Env<'a>, rest: &RestSource, operation: &Operation) -> (String, String) {
         let mut before = String::new();
+        let mut taken = crate::names::Taken::with(&["app", "input", "path", "request", "parts"]);
         let mut path = operation.path.trim();
         if self.path_is_exposed(operation) {
             self.report(&format!(
@@ -459,20 +649,32 @@ impl<'a> Writer<'a> {
                 operations: vec![probe],
                 ..RestSource::default()
             });
-            if exposed {
-                self.report(&format!(
-                    "“{}” in “{}” holds a secret. The export leaves it out.",
-                    item.name, operation.name
-                ));
+            let secret = match &item.secret {
+                Some(secret) if !exposed => Some(secret.as_str()),
+                _ if exposed => {
+                    self.report(&format!(
+                        "“{}” in “{}” holds a secret. The exported application asks for it \
+                         instead.",
+                        item.name, operation.name
+                    ));
+                    Some(item.name.as_str())
+                }
+                _ => None,
+            };
+            if let Some(secret) = secret {
+                let ident = taken.free(&crate::names::snake(secret, "secret"));
+                before.push_str(&self.secret(&ident, secret, rest));
+                request.push_str(&format!(".secret_query({}, {ident})", quoted(&item.name)));
                 continue;
             }
             let value = self.lowered(env.value(&item.value, true), &operation.name);
             request.push_str(&format!(".query({}, {})", quoted(&item.name), value.arg()));
         }
-        if operation.body != Value::Empty && operation.method != Method::Get {
+        let sent = operation.sent_body();
+        if sent != Value::Empty && operation.method != Method::Get {
             let probe = Operation::new("a", Purpose::Other, Method::Post, "/");
             let exposed = is_exposed(RestSource {
-                operations: vec![probe.body(operation.body.clone())],
+                operations: vec![probe.body(sent.clone())],
                 ..RestSource::default()
             });
             if exposed {
@@ -481,13 +683,21 @@ impl<'a> Writer<'a> {
                     operation.name
                 ));
             } else {
-                let body = self.lowered(env.value(&operation.body, true), &operation.name);
+                let body = self.lowered(env.value(&sent, true), &operation.name);
                 let creates = operation.purpose == Purpose::Create;
                 let text = match body.text.as_str() {
                     "input" if !creates => "input".to_string(),
                     _ => body.arg(),
                 };
-                request.push_str(&format!(".json({text})"));
+                request.push_str(&match operation.body_kind {
+                    BodyKind::Json => format!(".json({text})"),
+                    BodyKind::Form => format!(".form({text})"),
+                    BodyKind::Multipart => {
+                        let files: Vec<String> =
+                            operation.files.iter().map(|name| quoted(name)).collect();
+                        format!(".files({text}, &[{}])", files.join(", "))
+                    }
+                });
             }
         }
         let signs_in = self.is_sign_in(operation);
@@ -495,7 +705,11 @@ impl<'a> Writer<'a> {
             request.push_str(".private()");
         }
         let headers = self.needs_headers(rest);
-        let token = self.takes_token(rest) && !signs_in;
+        let outside = self
+            .plan
+            .sign_in()
+            .is_some_and(|sign_in| sign_in.settings.oauth.is_some());
+        let token = self.takes_token(rest) && (!signs_in || outside);
         let asks = self.asks_for_secret(rest);
         let wait = if asks {
             ".await?"
@@ -570,6 +784,16 @@ impl<'a> Writer<'a> {
         format!("format!({}{args})", quoted(&pattern))
     }
 
+    /// Asks for a secret, which is only for this web service.
+    fn secret(&self, ident: &str, secret: &str, rest: &RestSource) -> String {
+        let place = origin(&self.base(rest)).unwrap_or_default();
+        format!(
+            "let {ident} = app.secrets.get(app.ui, {}, {}).await?;\n",
+            quoted(secret),
+            quoted(&place)
+        )
+    }
+
     fn asks_for_secret(&self, rest: &RestSource) -> bool {
         rest.headers.iter().any(|header| {
             matches!(header.value, HeaderValue::Secret { .. }) || is_exposed_header(header)
@@ -627,10 +851,7 @@ impl<'a> Writer<'a> {
                 taken.free(name);
             });
             let ident = taken.free(&crate::names::snake(&secret, "secret"));
-            secrets.push_str(&format!(
-                "let {ident} = app.secrets.get(app.ui, {}).await?;\n",
-                quoted(&secret)
-            ));
+            secrets.push_str(&self.secret(&ident, &secret, rest));
             let value = if prefix.is_empty() {
                 ident
             } else {
@@ -659,6 +880,77 @@ impl<'a> Writer<'a> {
              {start} with_headers({app}: App, request: Request) -> {result} {{\n{secrets}{end}\n}}\n"
         )
     }
+}
+
+/// What a request reads of the application, as values: when one of them changes,
+/// the rows have to be loaded again. `code` is a whole module.
+fn used(plan: &Plan<'_>, code: &str, list: &str) -> Vec<String> {
+    let start = list.find("\nasync fn list(").unwrap_or(list.len());
+    let end = list[start..]
+        .find("\n}\n")
+        .map_or(list.len(), |at| start + at);
+    let mut texts = vec![&list[start..end]];
+    if texts[0].contains("with_headers(") {
+        let at = code.find("fn with_headers(").unwrap_or(code.len());
+        texts.push(&code[at..]);
+    }
+    let mut found = std::collections::BTreeSet::new();
+    for text in texts {
+        for start in ["app.vars.", "app.session.", "app.data."] {
+            for (at, _) in text.match_indices(start) {
+                let call = &text[at..];
+                let Some(end) = end_of_call(call) else {
+                    continue;
+                };
+                let call = &call[..end];
+                let record = |variable: &crate::plan::VariablePlan| {
+                    matches!(variable.kind, VariableKind::List | VariableKind::Record)
+                        && call == format!("app.vars.{}.get()", variable.ident)
+                };
+                let is_value = call.starts_with("app.session.user(")
+                    || call == "app.session.person()"
+                    || call.ends_with(".selected_value()")
+                    || plan.variables.iter().any(record);
+                found.insert(if let Some(source) = call.strip_suffix(".rows()") {
+                    format!("as_list(&{source}.rows())")
+                } else if let Some(source) = call.strip_suffix(".selected()") {
+                    format!("{source}.selected_value()")
+                } else if is_value {
+                    call.to_string()
+                } else {
+                    format!("{call}.into()")
+                });
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Where a call such as `app.session.user("a)")` ends.
+fn end_of_call(text: &str) -> Option<usize> {
+    let open = text.find('(')?;
+    let (mut quoted, mut escaped) = (false, false);
+    for (at, c) in text[open..].char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => quoted = !quoted,
+            ')' if !quoted => return Some(open + at + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the application asks for the value of this part of an address.
+pub fn is_secret_item(item: &QueryItem) -> bool {
+    let mut probe = Operation::new("a", Purpose::Other, Method::Get, "/");
+    probe.query = vec![item.clone()];
+    item.secret.is_some()
+        || is_exposed(RestSource {
+            operations: vec![probe],
+            ..RestSource::default()
+        })
 }
 
 /// Whether a web service with only this part has a secret written out.

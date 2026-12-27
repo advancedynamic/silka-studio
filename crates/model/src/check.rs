@@ -5,12 +5,16 @@ use std::path::Path;
 
 use crate::action::{Action, Step};
 use crate::catalog::{self, Column, ComponentSpec, Editor, Series};
+use crate::database::{
+    changes_data, is_private_host, sql_parts, DatabaseSource, DatabaseUser, Encryption, SqlPart,
+};
 use crate::document::{Appearance, Navigation, Node, NodeId, Page, PageId, Project, Value};
 use crate::formula::{self, Expr, ExprKind, FormulaError, Function};
+use crate::language;
 use crate::names::{is_name, names_at, NameInfo, NamePlace};
 use crate::source::{
     exposed_secrets, is_private_address, is_table_name, names_secret, origin, value_has_secret,
-    DataSource, Purpose, SourceKind,
+    BodyKind, DataSource, Purpose, SourceKind,
 };
 use crate::store;
 use crate::style;
@@ -57,21 +61,36 @@ pub fn check(project: &Project) -> Vec<Problem> {
     checker.sign_in();
     checker.pages();
     checker.formulas();
+    checker.languages();
     let mut problems = checker.problems;
     problems.sort_by_key(|problem| problem.severity);
     problems
 }
 
+/// The warning that the project still has the id it began with. It matters
+/// when the application is given to others, so a build says it. [`check`] does
+/// not: while somebody still makes the application, it would always be there.
+pub fn example_id(project: &Project) -> Option<Problem> {
+    project.id.starts_with("com.example.").then(|| Problem {
+        severity: Severity::Warning,
+        place: global(Spot::Whole),
+        message: "The identifier of the application is still the example.".into(),
+        fix: "Choose your own in the project settings, for example com.mycompany.shop, before you share the \
+              application."
+            .into(),
+    })
+}
+
 /// Like [`check`], and also looks whether the pictures are in the folder.
 pub fn check_folder(project: &Project, folder: &Path) -> Vec<Problem> {
     let mut problems = check(project);
-    let mut look = |asset: &str, place: Place| {
+    let mut look = |what: &str, asset: &str, place: Place| {
         // A path that cannot be right is reported by `check` already.
         if store::asset_defect(asset).is_none() {
             if let Err(error) = store::asset_path(folder, asset) {
                 let message = match error {
                     store::StoreError::Io { .. } => {
-                        format!("The picture “{asset}” is not in the project.")
+                        format!("The {what} “{asset}” is not in the project.")
                     }
                     other => other.to_string(),
                 };
@@ -79,13 +98,14 @@ pub fn check_folder(project: &Project, folder: &Path) -> Vec<Problem> {
                     severity: Severity::Error,
                     place,
                     message,
-                    fix: "Choose the picture again.".into(),
+                    fix: format!("Choose the {what} again."),
                 });
             }
         }
     };
     if let Some(icon) = &project.icon {
         look(
+            "picture",
             icon,
             Place {
                 page: None,
@@ -93,6 +113,21 @@ pub fn check_folder(project: &Project, folder: &Path) -> Vec<Problem> {
                 spot: Spot::Whole,
             },
         );
+    }
+    for source in &project.sources {
+        if let SourceKind::Database(database) = &source.kind {
+            if let Encryption::ServerCertificate(file) = &database.encryption {
+                look(
+                    "certificate",
+                    file,
+                    Place {
+                        page: None,
+                        node: None,
+                        spot: Spot::Source(source.name.clone()),
+                    },
+                );
+            }
+        }
     }
     for page in &project.pages {
         page.root.walk(&mut |node| {
@@ -102,6 +137,7 @@ pub fn check_folder(project: &Project, folder: &Path) -> Vec<Problem> {
                     .is_some_and(|prop| prop.editor == Editor::Image);
                 if let (true, Some(asset)) = (is_image, value.as_text()) {
                     look(
+                        "picture",
                         asset,
                         Place {
                             page: Some(page.id.clone()),
@@ -147,6 +183,45 @@ fn on_node(page: &Page, node: &Node, spot: Spot) -> Place {
 }
 
 impl Checker<'_> {
+    fn languages(&mut self) {
+        let project = self.project;
+        let texts = language::texts(project);
+        for other in &project.languages.others {
+            let title = language::language_title(&other.code);
+            let missing = texts
+                .iter()
+                .filter(|said| other.translation(&said.text).is_none())
+                .count();
+            if missing > 0 {
+                let what = if missing == 1 {
+                    "1 text is".to_string()
+                } else {
+                    format!("{missing} texts are")
+                };
+                self.warn(
+                    global(Spot::Languages),
+                    format!("{what} not translated into {title} yet."),
+                    "Open “Languages and translations” in the File menu. Until then the \
+                     original text is shown.",
+                );
+            }
+            for said in &texts {
+                let translated = other.translation(&said.text).unwrap_or_default();
+                if let Some(wrong) = language::translation_defect(&said.text, translated) {
+                    self.error(
+                        Place {
+                            page: said.page.clone(),
+                            node: said.node.clone(),
+                            spot: said.spot.clone(),
+                        },
+                        format!("The {title} translation of “{}” cannot be used.", said.text),
+                        wrong,
+                    );
+                }
+            }
+        }
+    }
+
     fn error(&mut self, place: Place, message: impl Into<String>, fix: impl Into<String>) {
         self.add(Severity::Error, place, message, fix);
     }
@@ -188,12 +263,6 @@ impl Checker<'_> {
                     project.id
                 ),
                 "Use small words with dots between them, for example com.mycompany.shop.",
-            );
-        } else if project.id.starts_with("com.example.") {
-            self.warn(
-                whole(),
-                "The id of the application is still the example.",
-                "Choose your own id, for example com.mycompany.shop, before you share the application.",
             );
         }
         if !is_version(&project.version) {
@@ -331,7 +400,8 @@ impl Checker<'_> {
             if !names.insert(&source.name) {
                 self.duplicate(&source.name, place());
             }
-            if source.key_field.trim().is_empty() {
+            let is_database = matches!(source.kind, SourceKind::Database(_));
+            if source.key_field.trim().is_empty() && !is_database {
                 self.error(
                     place(),
                     format!("“{}” has no key field.", source.name),
@@ -367,6 +437,206 @@ impl Checker<'_> {
                     }
                 }
                 SourceKind::Sample(_) => {}
+                SourceKind::Database(database) => self.database(source, database),
+            }
+        }
+    }
+
+    fn database(&mut self, source: &DataSource, database: &DatabaseSource) {
+        let place = || global(Spot::Source(source.name.clone()));
+        let title = &source.name;
+        let engine = database.engine;
+        let host = database.host.trim();
+        if host.is_empty() {
+            self.error(
+                place(),
+                format!("“{title}” has no server."),
+                "Enter the name or the address of the database server.",
+            );
+        } else if !is_host(host) {
+            self.error(
+                place(),
+                format!("“{host}” is not the name of a server."),
+                "Enter only its name or address, for example db.example.com. The port has a field of its own.",
+            );
+        }
+        if database.database.trim().is_empty() {
+            self.error(
+                place(),
+                format!("“{title}” does not say which database of the server."),
+                "Choose a database.",
+            );
+        }
+        match &database.user {
+            DatabaseUser::Fixed(user) if user.trim().is_empty() => self.error(
+                place(),
+                format!("“{title}” has no user."),
+                "Enter the user of the database, or let each person sign in with their own.",
+            ),
+            DatabaseUser::Fixed(user) if !database.read_only => self.warn(
+                place(),
+                format!(
+                    "Everybody who has this application and the password can do everything in the database that “{user}” may do."
+                ),
+                "Use a database user with few rights, allow only reading, let each person sign in, or use a web service.",
+            ),
+            _ => {}
+        }
+        if database.password.trim().is_empty() {
+            self.error(
+                place(),
+                format!("The password of “{title}” has no name."),
+                "Enter what the application should call it when it asks, for example shop password.",
+            );
+        }
+        for secret in exposed_secrets(source) {
+            self.error(place(), secret.message, secret.fix);
+        }
+        match &database.encryption {
+            Encryption::Verified => {}
+            Encryption::ServerCertificate(file) => {
+                if let Some(reason) = store::asset_defect(file) {
+                    self.error(
+                        place(),
+                        format!("The certificate of “{title}” cannot be used: {reason}."),
+                        "Choose the file with the certificate again.",
+                    );
+                }
+            }
+            Encryption::Off if is_private_host(host) => self.warn(
+                place(),
+                format!("Others on the same network can read what “{title}” sends and gets."),
+                "Turn on encryption, unless the database is on this computer.",
+            ),
+            Encryption::Off => self.error(
+                place(),
+                format!(
+                    "“{title}” would send the password and the data over the internet unprotected."
+                ),
+                "Turn on encryption.",
+            ),
+        }
+        let is_name = |name: &str| engine.is_name(name);
+        for (what, name) in [("schema", &database.schema), ("table", &database.table)] {
+            if !name.is_empty() && !is_name(name) {
+                self.error(
+                    place(),
+                    format!("“{name}” cannot be the name of a {what}."),
+                    format!("Choose the {what} again."),
+                );
+            }
+        }
+        if database.table.is_empty() && database.list_query().is_none() {
+            self.warn(
+                place(),
+                format!("“{title}” has no table and no query that gives rows."),
+                "Choose a table, or add a query that only reads.",
+            );
+        }
+        if !database.table.is_empty() && source.key_field.is_empty() && !database.read_only {
+            self.warn(
+                place(),
+                format!(
+                    "The table of “{title}” has no key, so its rows cannot be changed or deleted."
+                ),
+                "Choose the field that is different for every row, or allow only reading.",
+            );
+        }
+        let mut seen = HashSet::new();
+        for name in std::iter::once(&source.key_field).chain(source.fields.iter().map(|f| &f.name))
+        {
+            if name.is_empty() {
+                continue;
+            }
+            if !is_name(name) {
+                self.error(
+                    place(),
+                    format!("“{name}” cannot be the name of a field in “{title}”."),
+                    "Read the fields from the database again.",
+                );
+            }
+            // The key may be listed, because here it says what kind it is.
+            if !seen.insert(name) && *name != source.key_field {
+                self.error(
+                    place(),
+                    format!("“{title}” has the field “{name}” twice."),
+                    "Remove one of them.",
+                );
+            }
+        }
+        self.queries(source, database);
+    }
+
+    fn queries(&mut self, source: &DataSource, database: &DatabaseSource) {
+        let place = || global(Spot::Source(source.name.clone()));
+        let mut seen = HashSet::new();
+        for query in &database.queries {
+            let name = &query.name;
+            if name.trim().is_empty() || !seen.insert(name) {
+                self.error(
+                    place(),
+                    format!(
+                        "“{}” has two queries with the same name, or one without a name.",
+                        source.name
+                    ),
+                    "Give every query its own name.",
+                );
+            }
+            let parts = match sql_parts(database.engine, &query.sql) {
+                Ok(parts) => parts,
+                Err(why) => {
+                    self.error(
+                        place(),
+                        format!("The query “{name}” cannot be used: {why}"),
+                        "Correct the query.",
+                    );
+                    continue;
+                }
+            };
+            let used: Vec<&String> = parts
+                .iter()
+                .filter_map(|part| match part {
+                    SqlPart::Parameter(name) => Some(name),
+                    SqlPart::Text(_) => None,
+                })
+                .collect();
+            for parameter in &used {
+                if !query.parameters.iter().any(|one| one.name == **parameter) {
+                    self.error(
+                        place(),
+                        format!("The query “{name}” uses “:{parameter}”, which has no value."),
+                        "Add it to the values of the query.",
+                    );
+                }
+            }
+            for one in &query.parameters {
+                if !used.contains(&&one.name) {
+                    self.warn(
+                        place(),
+                        format!("The query “{name}” does not use “:{}”.", one.name),
+                        "Remove the value, or use it in the query.",
+                    );
+                }
+            }
+            let changes = changes_data(database.engine, &query.sql);
+            if changes && !query.changes_data {
+                self.error(
+                    place(),
+                    format!(
+                        "The query “{name}” changes data, but is marked as one that only reads."
+                    ),
+                    "Mark it as a query that changes data.",
+                );
+            }
+            if (changes || query.changes_data) && database.read_only {
+                self.error(
+                    place(),
+                    format!(
+                        "The query “{name}” changes data, but “{}” only allows reading.",
+                        source.name
+                    ),
+                    "Remove the query, or allow changes.",
+                );
             }
         }
     }
@@ -447,6 +717,33 @@ impl Checker<'_> {
         }
         let mut seen = HashSet::new();
         for operation in &rest.operations {
+            for file in &operation.files {
+                let there = match operation.sent_body() {
+                    Value::Record(fields) => fields.contains_key(file),
+                    // A formula can give any fields.
+                    _ => true,
+                };
+                if operation.body_kind != BodyKind::Multipart || !there {
+                    self.warn(
+                        place(),
+                        format!("The file “{file}” of “{}” is not sent.", operation.name),
+                        "Send form fields and files, and add a field with this name to what is sent.",
+                    );
+                }
+            }
+            for item in &operation.query {
+                if item
+                    .secret
+                    .as_deref()
+                    .is_some_and(|name| name.trim().is_empty())
+                {
+                    self.error(
+                        place(),
+                        format!("The secret “{}” in “{}” has no name.", item.name, operation.name),
+                        "Enter what the application should call it when it asks, for example api key.",
+                    );
+                }
+            }
             if operation.name.trim().is_empty() || !seen.insert(&operation.name) {
                 self.error(
                     place(),
@@ -491,7 +788,8 @@ impl Checker<'_> {
         };
         match project.source(&sign_in.source).map(|source| &source.kind) {
             Some(SourceKind::Rest(rest)) => {
-                if rest.operation(&sign_in.operation).is_none() {
+                let optional = sign_in.oauth.is_some() && sign_in.operation.is_empty();
+                if rest.operation(&sign_in.operation).is_none() && !optional {
                     self.error(
                         place(),
                         "The operation for signing in does not exist.",
@@ -512,7 +810,27 @@ impl Checker<'_> {
                 "Choose a data source that is a web service.",
             ),
         }
-        if sign_in.token_path.trim().is_empty() {
+        if let Some(oauth) = &sign_in.oauth {
+            for (what, url) in [
+                ("The page for signing in", &oauth.authorize_url),
+                ("The address that gives the token", &oauth.token_url),
+            ] {
+                if !is_private_address(url) {
+                    self.error(
+                        place(),
+                        format!("{what} is not a protected web address."),
+                        "Enter the address the service gives you. It starts with https://.",
+                    );
+                }
+            }
+            if oauth.client_id.trim().is_empty() {
+                self.error(
+                    place(),
+                    "The service does not know this application yet.",
+                    "Register the application with the service, and enter the client id you get.",
+                );
+            }
+        } else if sign_in.token_path.trim().is_empty() {
             self.error(
                 place(),
                 "It is not known where the answer of the web service has the token, which proves who signed in.",
@@ -802,7 +1120,7 @@ impl Checker<'_> {
             Value::Text(name) => match self.project.source(&name) {
                 Some(source) => (
                     source.known_fields(),
-                    matches!(source.kind, SourceKind::Rest(_)),
+                    matches!(source.kind, SourceKind::Rest(_) | SourceKind::Database(_)),
                 ),
                 None => return,
             },
@@ -1002,6 +1320,28 @@ impl Checker<'_> {
                 format!("“{what}” does nothing, because signing in is not set up."),
                 "Set up signing in, or remove the action.",
             ),
+            Step::SetLanguage {
+                language: language @ (Value::Empty | Value::Text(_)),
+            } if !project
+                .languages
+                .has(language.as_text().unwrap_or_default()) =>
+            {
+                let code = language.as_text().unwrap_or_default();
+                let message = if code.is_empty() {
+                    "No language is chosen for “Change the language”.".to_string()
+                } else {
+                    format!(
+                        "The application is not translated into {}.",
+                        language::language_title(code)
+                    )
+                };
+                self.error(
+                    place(),
+                    message,
+                    "Choose a language, or add it under “Languages and translations” in the \
+                     File menu.",
+                );
+            }
             Step::If {
                 then, otherwise, ..
             } if then.is_empty() && otherwise.is_empty() => self.warn(
@@ -1064,12 +1404,16 @@ impl Checker<'_> {
                 ),
             );
         }
+        if let SourceKind::Database(database) = &source.kind {
+            self.database_step(source, database, step, place);
+            return;
+        }
         let SourceKind::Rest(rest) = &source.kind else {
             if let Step::CallSource { .. } = step {
                 self.error(
                     place(),
                     format!("“{}” is not a web service.", source.name),
-                    "Choose a web service.",
+                    "Choose a web service or a database.",
                 );
             }
             return;
@@ -1103,6 +1447,76 @@ impl Checker<'_> {
                 format!("“{}” has no operation for {job}.", source.name),
                 "Add one to the data source.",
             );
+        }
+    }
+
+    fn database_step(
+        &mut self,
+        source: &DataSource,
+        database: &DatabaseSource,
+        step: &Step,
+        place: &dyn Fn() -> Place,
+    ) {
+        let title = &source.name;
+        match step {
+            Step::CallSource { operation, .. } => {
+                if database.query(operation).is_none() {
+                    self.error(
+                        place(),
+                        format!("“{title}” has no query “{operation}”."),
+                        "Choose a query.",
+                    );
+                }
+            }
+            Step::CreateRecord { .. } | Step::UpdateRecord { .. } | Step::DeleteRecord { .. } => {
+                if database.read_only {
+                    self.error(
+                        place(),
+                        format!("“{title}” only allows reading."),
+                        "Allow changes in the settings of the data, or remove the action.",
+                    );
+                } else if database.table.is_empty() {
+                    self.error(
+                        place(),
+                        format!("“{title}” has no table to change."),
+                        "Choose a table for it, or run a query instead.",
+                    );
+                } else if source.key_field.is_empty() && !matches!(step, Step::CreateRecord { .. })
+                {
+                    self.error(
+                        place(),
+                        format!("The table of “{title}” has no key, so its rows cannot be changed or deleted."),
+                        "Choose the field that is different for every row.",
+                    );
+                }
+            }
+            _ => {}
+        }
+        if let Step::CreateRecord { values, .. } | Step::UpdateRecord { values, .. } = step {
+            for field in values.keys() {
+                let known = source.fields.iter().any(|known| known.name == *field);
+                if !known && !source.fields.is_empty() && *field != source.key_field {
+                    self.error(
+                        place(),
+                        format!("“{title}” has no field “{field}”."),
+                        "Choose a field of the table.",
+                    );
+                }
+            }
+        }
+        if let Step::CreateRecord { values, .. } = step {
+            for field in source.fields.iter().filter(|field| field.required) {
+                if !values.contains_key(&field.name) {
+                    self.error(
+                        place(),
+                        format!(
+                            "A new record of “{title}” needs the field “{}”.",
+                            field.name
+                        ),
+                        "Add the field with its value.",
+                    );
+                }
+            }
         }
     }
 
@@ -1339,6 +1753,15 @@ fn reachable_pages(project: &Project) -> HashSet<&str> {
         });
     }
     seen
+}
+
+/// A name or an address of a server, without a port, a path or a user.
+fn is_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>().is_ok()
+        || host
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 /// `com.example.app`: at least two parts of letters, digits and `-`.

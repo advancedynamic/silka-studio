@@ -1,6 +1,16 @@
 //! The real application without a window, driven like a person would.
 #![allow(dead_code)]
 
+#[cfg(unix)]
+mod player;
+mod service;
+
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use player::*;
+#[allow(unused_imports)]
+pub use service::*;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -334,4 +344,82 @@ impl Camera {
             std::fs::write(&file, png::encode(&picture)).unwrap();
         }
     }
+}
+
+// -- what a test does with the controls ---------------------------------------
+
+/// Every control that can be used has a name.
+pub fn assert_named(d: &Drive, at: &str) {
+    for entry in d.ui.access_tree().entries() {
+        let used = matches!(
+            entry.node.role,
+            AccessRole::Button
+                | AccessRole::TextInput
+                | AccessRole::MultilineTextInput
+                | AccessRole::Switch
+                | AccessRole::CheckBox
+        );
+        let named = entry.node.label.as_deref().is_some_and(|l| !l.is_empty());
+        assert!(!used || named, "{at}: no name for {:?}", entry.node);
+    }
+}
+
+pub fn has_text(d: &Drive, words: &str) -> bool {
+    let tree = d.ui.access_tree();
+    let found = tree.entries().iter().any(|e| {
+        let is = |t: &Option<String>| t.as_deref().is_some_and(|t| t.contains(words));
+        is(&e.node.label) || is(&e.node.value)
+    });
+    found
+}
+
+/// Scrolls until a control can be clicked, then clicks it.
+pub fn press(d: &mut Drive, label: &str) {
+    reach(d, label);
+    let at = d.control(label);
+    d.click_at(at);
+}
+
+pub fn write(d: &mut Drive, label: &str, text: &str) {
+    reach(d, label);
+    d.fill(label, text);
+}
+
+/// Turns the wheel over the list around a control until the control is seen.
+pub fn reach(d: &mut Drive, label: &str) {
+    for _ in 0..30 {
+        let at = d.control(label);
+        let tree = d.ui.access_tree();
+        let entries = tree.entries();
+        let mut own = entries
+            .iter()
+            .rev()
+            .find(|e| e.node.label.as_deref() == Some(label) && e.bounds.center() == at);
+        let mut around = None;
+        while let Some(entry) = own {
+            if entry.node.role == AccessRole::ScrollView {
+                around = Some(entry.bounds);
+                break;
+            }
+            own = entries.iter().find(|e| Some(e.id) == entry.parent);
+        }
+        let Some(around) = around else { return };
+        let (top, bottom) = (around.origin.y + 14.0, around.max_y() - 14.0);
+        let by = if at.y < top {
+            (top - at.y).max(40.0)
+        } else if at.y > bottom {
+            -(at.y - bottom).max(40.0)
+        } else {
+            return;
+        };
+        d.ui.move_to(Point::new(around.origin.x + 4.0, around.center().y));
+        d.ui.scroll_by(0.0, by);
+        d.settle();
+        if d.control(label) == at {
+            // The other direction, if this list turns the other way.
+            d.ui.scroll_by(0.0, -by);
+            d.settle();
+        }
+    }
+    panic!("“{label}” cannot be scrolled to");
 }

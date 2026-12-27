@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::rc::Rc;
+use std::time::Duration;
 
 use silka::prelude::*;
 
@@ -35,6 +36,12 @@ pub trait Row: Fields + Default + PartialEq {
 
     fn list(app: App) -> impl Future<Output = Result<Vec<Value>>>;
 
+    /// What the request for the rows is made from. When it changes, the rows
+    /// are loaded again.
+    fn used(_app: App) -> Vec<Value> {
+        Vec::new()
+    }
+
     fn create(_app: App, _record: Value) -> impl Future<Output = Result<Value>> {
         async { cannot("added to") }
     }
@@ -64,6 +71,8 @@ pub struct Source<T: Row> {
     loading: Signal<bool>,
     /// Counts the requests, so a slow old answer does not replace a new one.
     request: Signal<u64>,
+    /// What the rows were asked for with; nothing when nobody asked yet.
+    used: Signal<Option<Vec<Value>>>,
 }
 
 // Written out because a derive would ask for `T: Copy`.
@@ -82,6 +91,7 @@ impl<T: Row> Source<T> {
             error: rt.signal(String::new()),
             loading: rt.signal(false),
             request: rt.signal(0),
+            used: rt.signal(None),
         }
     }
 
@@ -154,6 +164,7 @@ impl<T: Row> Source<T> {
     pub async fn load(self, app: App) -> Result {
         let request = self.request.peek() + 1;
         self.request.set(request);
+        self.used.set(Some(T::used(app)));
         self.loading.set(true);
         let result = T::list(app).await;
         if self.request.peek() != request {
@@ -177,10 +188,35 @@ impl<T: Row> Source<T> {
         Ok(())
     }
 
+    /// Loads the rows again when something their request is made from has
+    /// changed. Call it while the window is built, so that it hears of changes.
+    pub fn follow(self, app: App) {
+        let used = T::used(app);
+        let old = self.used.peek();
+        if old.is_none_or(|old| old == used) {
+            return;
+        }
+        app.ui.start_soon(async move {
+            let request = self.request.peek() + 1;
+            self.request.set(request);
+            self.used.set(Some(used));
+            self.loading.set(true);
+            // Somebody may still be typing. The wait is on another thread.
+            let pause = || {
+                std::thread::sleep(Duration::from_millis(250));
+                Ok(())
+            };
+            let _waited = app.ui.background(pause).await;
+            if self.request.peek() == request {
+                let _shown_in_the_page = self.load(app).await;
+            }
+        });
+    }
+
     /// Loads the rows when nobody has asked for them yet. A failure is shown
     /// where the rows would be.
     pub async fn load_once(self, app: App) {
-        if self.request.peek() == 0 {
+        if self.used.peek().is_none() {
             let _shown_in_the_page = self.load(app).await;
         }
     }
@@ -199,33 +235,35 @@ impl<T: Row> Source<T> {
         self.rows.set(Rc::default());
         self.error.set(String::new());
         self.loading.set(false);
-        self.request.set(0);
+        // An answer that is still on its way belongs to the person before.
+        self.request.update(|request| *request += 1);
+        self.used.set(None);
     }
 
     /// Adds a row and gives it as it was stored.
     pub async fn create(self, app: App, record: Value) -> Result<Value> {
         let created = T::create(app, record).await?;
-        self.load_again(app).await;
+        self.refresh(app).await;
         Ok(created)
     }
 
     /// Changes the given fields of the row with this key.
     pub async fn update(self, app: App, key: impl Into<Value>, changes: Value) -> Result<Value> {
         let updated = T::update(app, chosen(key)?, changes).await?;
-        self.load_again(app).await;
+        self.refresh(app).await;
         Ok(updated)
     }
 
     pub async fn delete(self, app: App, key: impl Into<Value>) -> Result {
         T::delete(app, chosen(key)?).await?;
-        self.load_again(app).await;
+        self.refresh(app).await;
         Ok(())
     }
 
     /// Brings the rows up to date after a change, if they are shown anywhere.
     /// The change itself worked, so a failure here is only shown in the page.
-    async fn load_again(self, app: App) {
-        if self.request.peek() > 0 {
+    pub async fn refresh(self, app: App) {
+        if self.used.peek().is_some() {
             let _shown_in_the_page = self.load(app).await;
         }
     }

@@ -18,5 +18,8 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 # The clock and calendar of the user, for TODAY, NOW and DATE_ADD.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Packs: hashes and compression, both pure Rust.
+# Descriptions of web services are often written in YAML. This one limits how
+# often a file may repeat its own parts.
+serde_yaml_ng = "0.10"
 sha2 = "0.10"
 miniz_oxide = { version = "0.8", features = ["with-alloc"] }

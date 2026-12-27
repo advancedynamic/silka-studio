@@ -644,6 +644,233 @@ pub fn splitter(label: impl Into<String>, vertical: bool, on_move: impl Fn(f32) 
 }
 
 // ---------------------------------------------------------------------------
+// Grip
+// ---------------------------------------------------------------------------
+
+/// A part of the frame of a page, to make its window larger or smaller.
+#[derive(Clone)]
+pub struct GripProps {
+    label: String,
+    across: bool,
+    down: bool,
+    color: Color,
+    active: Color,
+    on_move: Rc<dyn Fn(Point)>,
+}
+
+struct GripBox {
+    p: GripProps,
+    hovered: bool,
+    focused: bool,
+    from: Option<Point>,
+}
+
+impl RenderNode for GripBox {
+    fn type_name(&self) -> &'static str {
+        "Grip"
+    }
+
+    fn layout(&mut self, _: &mut LayoutCtx<'_>, c: BoxConstraints) -> Size {
+        let long = |max: f32| if max.is_finite() { max } else { 0.0 };
+        c.constrain(Size::new(long(c.max_width), long(c.max_height)))
+    }
+
+    fn paint(&self, ctx: &mut PaintCtx<'_>) {
+        let b = ctx.local_bounds();
+        let on = self.hovered || self.focused || self.from.is_some();
+        let color = if on { self.p.active } else { self.p.color };
+        let (width, height) = match (self.p.across, self.p.down) {
+            (true, true) => (6.0, 6.0),
+            (true, false) => (4.0, 36.0_f32.min(b.size.height)),
+            _ => (36.0_f32.min(b.size.width), 4.0),
+        };
+        let c = b.center();
+        let bar = Rect::new(c.x - width * 0.5, c.y - height * 0.5, width, height);
+        let round = Corners::uniform(3.0, silka::paint::CornerStyle::Arc);
+        ctx.quad(
+            Quad::new(bar)
+                .background(color)
+                .corners(round.clamp_to(bar.size)),
+        );
+    }
+
+    fn access(&self, node: &mut AccessNode) {
+        node.role = AccessRole::Separator;
+        node.label = Some(self.p.label.clone());
+        node.actions = AccessActions::FOCUS;
+    }
+
+    fn hit_behavior(&self) -> HitBehavior {
+        HitBehavior::Opaque
+    }
+
+    fn focus_policy(&self) -> FocusPolicy {
+        FocusPolicy {
+            focusable: true,
+            ..FocusPolicy::default()
+        }
+    }
+
+    fn cursor(&self) -> Option<CursorIcon> {
+        Some(match (self.p.across, self.p.down) {
+            (true, true) => CursorIcon::ResizeNwSe,
+            (true, false) => CursorIcon::ResizeHorizontal,
+            _ => CursorIcon::ResizeVertical,
+        })
+    }
+
+    fn event(&mut self, ctx: &mut EventCtx<'_>, event: &Event) {
+        match event {
+            Event::Pointer(p) => {
+                match p.phase {
+                    PointerPhase::Enter => self.hovered = true,
+                    PointerPhase::Leave => self.hovered = false,
+                    PointerPhase::Down if p.button == Some(PointerButton::Primary) => {
+                        self.from = Some(p.position);
+                        ctx.capture_pointer();
+                        ctx.handled();
+                    }
+                    PointerPhase::Move => {
+                        if let Some(from) = self.from.filter(|from| *from != p.position) {
+                            self.from = Some(p.position);
+                            let by = Point::new(p.position.x - from.x, p.position.y - from.y);
+                            (self.p.on_move.clone())(by);
+                            ctx.handled();
+                        }
+                    }
+                    PointerPhase::Up | PointerPhase::Cancel if self.from.is_some() => {
+                        self.from = None;
+                        ctx.release_pointer();
+                        ctx.handled();
+                    }
+                    _ => {}
+                }
+                ctx.request_paint();
+            }
+            Event::Key(k) if k.is_pressed() && k.modifiers.is_empty() => {
+                const STEP: f32 = 8.0;
+                let by = match &k.code {
+                    KeyCode::Named(NamedKey::ArrowLeft) if self.p.across => Point::new(-STEP, 0.0),
+                    KeyCode::Named(NamedKey::ArrowRight) if self.p.across => Point::new(STEP, 0.0),
+                    KeyCode::Named(NamedKey::ArrowUp) if self.p.down => Point::new(0.0, -STEP),
+                    KeyCode::Named(NamedKey::ArrowDown) if self.p.down => Point::new(0.0, STEP),
+                    _ => return,
+                };
+                (self.p.on_move.clone())(by);
+                ctx.handled();
+            }
+            Event::Focus(f) => {
+                self.focused = *f == FocusEvent::Gained;
+                ctx.request_paint();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ViewNode for GripProps {
+    fn build(&self) -> Box<dyn RenderNode> {
+        Box::new(GripBox {
+            p: self.clone(),
+            hovered: false,
+            focused: false,
+            from: None,
+        })
+    }
+
+    fn update(&self, node: &mut dyn RenderNode) -> Dirty {
+        node.downcast_mut::<GripBox>().expect("the same view").p = self.clone();
+        Dirty::PAINT
+    }
+}
+
+/// `on_move` gets how far the pointer went since the last time.
+pub fn grip(
+    label: impl Into<String>,
+    across: bool,
+    down: bool,
+    on_move: impl Fn(Point) + 'static,
+) -> View {
+    let t = active_theme();
+    View::new(GripProps {
+        label: label.into(),
+        across,
+        down,
+        color: t.color.label.with_alpha(0.2),
+        active: t.color.accent,
+        on_move: Rc::new(on_move),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zoom
+// ---------------------------------------------------------------------------
+
+type OnZoom = Rc<dyn Fn(f32, Point)>;
+
+/// Hears a pinch, and scrolling with Command held.
+struct ZoomProps(OnZoom);
+
+struct ZoomBox(OnZoom);
+
+impl RenderNode for ZoomBox {
+    fn type_name(&self) -> &'static str {
+        "ZoomArea"
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, c: BoxConstraints) -> Size {
+        let child = ctx.child(0);
+        let size = ctx.layout_child(child, c);
+        ctx.place_child(child, Point::ZERO);
+        size
+    }
+
+    fn access(&self, node: &mut AccessNode) {
+        node.role = AccessRole::Container;
+    }
+
+    /// Also beside the page, but a click there is for what is behind.
+    fn hit_behavior(&self) -> HitBehavior {
+        HitBehavior::Translucent
+    }
+
+    fn event(&mut self, ctx: &mut EventCtx<'_>, event: &Event) {
+        match event {
+            Event::Magnify(m) => {
+                (self.0.clone())(m.factor(), m.position);
+                ctx.handled();
+            }
+            Event::Scroll(s) if s.modifiers.contains(Modifiers::COMMAND) => {
+                // A notch of a wheel is about a tenth larger or smaller.
+                let factor = (s.delta.to_points(40.0).y * 0.0025).clamp(-0.5, 0.5).exp();
+                (self.0.clone())(factor, s.position);
+                ctx.handled();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ViewNode for ZoomProps {
+    fn build(&self) -> Box<dyn RenderNode> {
+        Box::new(ZoomBox(self.0.clone()))
+    }
+
+    fn update(&self, node: &mut dyn RenderNode) -> Dirty {
+        node.downcast_mut::<ZoomBox>().expect("the same view").0 = self.0.clone();
+        Dirty::NONE
+    }
+}
+
+/// `on_zoom` gets the number to multiply the zoom by, and where in the window
+/// the pointer is.
+pub fn zoom_area(child: impl Into<View>, on_zoom: impl Fn(f32, Point) + 'static) -> View {
+    Builder::new(ZoomProps(Rc::new(on_zoom)))
+        .child(child)
+        .into()
+}
+
+// ---------------------------------------------------------------------------
 // Picture
 // ---------------------------------------------------------------------------
 

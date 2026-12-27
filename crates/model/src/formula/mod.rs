@@ -23,14 +23,27 @@ mod format;
 mod functions;
 mod parser;
 mod suggest;
+mod words;
 
 pub use eval::{
     eval, eval_parts, eval_text, eval_with_item, pick_rows, resolve, resolve_template, sort_order,
-    truthy, RowPick, Scope,
+    truthy, uses_item, RowPick, Scope,
 };
 pub use format::{is_date, Moment};
 pub use functions::Function;
 pub use parser::{parse, parse_template, BinaryOp, Expr, ExprKind, TemplatePart, UnaryOp};
+/// The way to read a field in a formula: `customers.name`, or
+/// `customers["First name"]`.
+pub fn field_path(of: &str, field: &str) -> String {
+    let simple = field.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && field.chars().all(|c| c.is_alphanumeric() || c == '_');
+    if simple {
+        format!("{of}.{field}")
+    } else {
+        format!("{of}[\"{}\"]", field.replace('"', "\"\""))
+    }
+}
+
 pub use suggest::{suggest, suggest_in_text, Suggestion};
 
 pub(crate) use parser::{rename_roots, rename_roots_in_text};

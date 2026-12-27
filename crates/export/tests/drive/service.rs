@@ -36,7 +36,26 @@ fn the_web_service_is_asked() {
         wait(&mut window);
         assert_eq!(names(), after, "{button}");
     }
-    // What the service says is shown.
+    // It says what to do; what the service writes can repeat what was sent.
     let shown = window.access_dump();
-    assert!(shown.contains("A person needs a name."), "{shown}");
+    assert!(shown.contains("Check what you entered (422)"), "{shown}");
+
+    for city in ["Ro", "Rome"] {
+        app.vars.city.set(city.into());
+        window.advance(3);
+    }
+    for _ in 0..3 {
+        wait(&mut window);
+    }
+    assert!(!app.data.people.loading());
+
+    // Work that breaks is told, and nothing waits for it.
+    app.ui
+        .run(async move { app.ui.background::<()>(|| panic!("on purpose")).await });
+    wait(&mut window);
+    let shown = window.access_dump();
+    assert!(
+        shown.contains("Something went wrong. Try again."),
+        "{shown}"
+    );
 }

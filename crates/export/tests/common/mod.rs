@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use studio_model::catalog::{catalog, Column, ColumnAlign, Editor, PropSpec, Series};
 use studio_model::{
-    Action, Align, DataSource, Edges, Field, FileFormat, Formula, Header, HeaderValue, Justify,
+    Action, Align, BodyKind, DataSource, DatabaseEngine, DatabaseQuery, DatabaseSource,
+    DatabaseUser, Edges, Encryption, Field, FileFormat, Formula, Header, HeaderValue, Justify,
     Layout, Method, Navigation, Node, Operation, Page, Pagination, Project, Purpose, QueryItem,
     Record, RestSource, SampleSource, SignIn, Size, SourceKind, Step, TableSource, Tone, Value,
     Variable, VariableKind,
@@ -151,6 +152,10 @@ fn sources() -> Vec<DataSource> {
                 query: vec![
                     QueryItem::new("q", formula("input.search")),
                     QueryItem::new("sort", "name"),
+                    QueryItem::new("title", formula("title")),
+                    QueryItem::new("who", "{user.name} {person.name} {months.selected.month}"),
+                    QueryItem::new("rows", formula("COUNT(months.rows)")),
+                    QueryItem::secret("access", "api key"),
                     QueryItem::new("limit", 20.0),
                 ],
                 pagination: Pagination::page("page", "size", 50),
@@ -184,6 +189,17 @@ fn sources() -> Vec<DataSource> {
                 ..page(Pagination::cursor("after", "next.cursor"))
             },
             Operation::new("log in", Purpose::Other, Method::Post, "/login").body(formula("input")),
+            Operation {
+                body_kind: BodyKind::Form,
+                ..Operation::new("send a form", Purpose::Other, Method::Post, "/form")
+            }
+            .body(Value::record([("title", input("title"))])),
+            Operation {
+                body_kind: BodyKind::Multipart,
+                files: vec!["file".into()],
+                ..Operation::new("send a file", Purpose::Other, Method::Post, "/files")
+            }
+            .body(formula("input")),
         ],
         extra: Default::default(),
     };
@@ -199,7 +215,45 @@ fn sources() -> Vec<DataSource> {
         ..RestSource::default()
     };
     let news = DataSource::new("silka", SourceKind::Rest(bare));
-    vec![customers, months, items, news]
+    let base = |table: &str| DatabaseSource {
+        table: table.into(),
+        password: "shop password".into(),
+        ..DatabaseSource::new(DatabaseEngine::Postgres, "db.example.com", "shop", "app")
+    };
+    let mut orders = DataSource::new("orders", SourceKind::Database(base("order \"lines\"")));
+    orders.fields = vec![
+        field("total", VariableKind::Number),
+        field("day", VariableKind::Date),
+        field("paid", VariableKind::YesNo),
+        field("extra", VariableKind::Record),
+    ];
+    let questions = DatabaseSource {
+        user: DatabaseUser::AskEachPerson,
+        queries: vec![
+            DatabaseQuery::new(
+                "by title",
+                "SELECT * FROM orders\nWHERE title = :title AND 1 < :n",
+            )
+            .parameter("title", formula("title"))
+            .parameter("n", formula("input.n")),
+            DatabaseQuery::new("clean up", "DELETE FROM orders WHERE total < :total")
+                .parameter("total", formula("input.total"))
+                .changes_data(),
+        ],
+        ..base("")
+    };
+    let mut totals = DataSource::new("totals", SourceKind::Database(questions));
+    totals.fields = vec![field("total", VariableKind::Number)];
+    let read_only = DatabaseSource {
+        engine: DatabaseEngine::SqlServer,
+        host: "127.0.0.1".into(),
+        encryption: Encryption::Off,
+        read_only: true,
+        queries: vec![DatabaseQuery::new("never", "DELETE FROM a").changes_data()],
+        ..base("archive")
+    };
+    let archive = DataSource::new("archive", SourceKind::Database(read_only));
+    vec![customers, months, items, news, orders, totals, archive]
 }
 
 /// A value for a prop, once written down and once worked out.

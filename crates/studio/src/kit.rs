@@ -286,19 +286,13 @@ pub fn popup_button(
 
 /// One line to type in, for the panels.
 pub fn input(value: impl Into<String>, label: &str) -> silka::widgets::TextField {
-    let mut t = active_theme();
-    // The hint in an empty field is too faint to read in the light theme.
-    t.color.tertiary_label = pale_ink(&t);
-    silka::widgets::text_field_in(&silka::widgets::active_fonts(), &t, value)
+    let t = active_theme();
+    silka::widgets::text_field(value)
         .label(label)
         .min_height(FIELD)
-        // A field only draws its text anew in another color when its layout
-        // changes too; without this it is white on white after going from dark
-        // to light.
-        .padding(Insets::symmetric(
-            7.0,
-            if t.appearance.is_dark() { 3.001 } else { 3.0 },
-        ))
+        // The usual colour of the hint is too faint in the light theme.
+        .placeholder_color_raw(pale_ink(&t))
+        .padding(Insets::symmetric(7.0, 3.0))
         .corners(t.corners(5.0))
 }
 

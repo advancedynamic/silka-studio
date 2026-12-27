@@ -7,6 +7,7 @@ mod common;
 
 use build::{check, drive, exported, options, Folder};
 use studio_model::templates::{admin, blank, dashboard, form};
+use studio_model::{Encryption, OAuth, SourceKind};
 
 #[test]
 #[ignore = "compiles silka and an application, which takes minutes; run it with -- --ignored"]
@@ -55,8 +56,15 @@ fn every_component_and_every_action() {
     let project = folder.join("project");
     std::fs::create_dir_all(project.join("assets")).unwrap();
     std::fs::write(project.join("assets/logo.png"), PNG).unwrap();
+    std::fs::write(project.join("assets/ca.pem"), "a certificate").unwrap();
     let out = folder.join("out");
-    let report = studio_export::export(&common::everything(), &project, &out, &options()).unwrap();
+    let mut everything = common::everything();
+    for source in &mut everything.sources {
+        if let SourceKind::Database(base) = &mut source.kind {
+            base.encryption = Encryption::ServerCertificate("assets/ca.pem".into());
+        }
+    }
+    let report = studio_export::export(&everything, &project, &out, &options()).unwrap();
     assert!(
         !report
             .todos
@@ -67,6 +75,31 @@ fn every_component_and_every_action() {
     );
     assert_eq!(std::fs::read(out.join("assets/logo.png")).unwrap(), PNG);
     check(&out);
+}
+
+#[test]
+#[ignore = "compiles silka and an application, which takes minutes; run it with -- --ignored"]
+fn signing_in_with_the_browser() {
+    let folder = Folder::new("browser");
+    let mut project = common::everything();
+    // One page is enough: what counts is around it.
+    let page = project.sign_in.as_ref().expect("it has one").page.clone();
+    project.pages.retain(|one| one.id == page);
+    project.start_page = page;
+    let sign_in = project.sign_in.as_mut().expect("it has one");
+    let mut oauth = OAuth::new(
+        "https://login.example.com/start",
+        "https://login.example.com/token",
+        "app",
+    );
+    oauth.scopes = "read write".into();
+    sign_in.oauth = Some(oauth);
+    exported(&project, &folder, "with_person");
+    check(&folder.join("with_person"));
+    let sign_in = project.sign_in.as_mut().expect("it has one");
+    sign_in.operation.clear();
+    exported(&project, &folder, "alone");
+    check(&folder.join("alone"));
 }
 
 #[test]

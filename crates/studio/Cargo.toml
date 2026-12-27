@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 studio-model.workspace = true
-# The canvas draws with the runtime; until it does, nothing here uses it.
 studio-runtime.workspace = true
 studio-package.workspace = true
 studio-export.workspace = true

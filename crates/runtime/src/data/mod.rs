@@ -1,6 +1,10 @@
 //! Where rows come from. Everything in here runs away from the thread that
 //! draws and knows nothing about signals: requests go in, values come out.
 
+pub(crate) mod connect;
+pub mod database;
+pub(crate) mod filter;
+pub(crate) mod oauth;
 pub(crate) mod request;
 pub(crate) mod rest;
 pub(crate) mod table;

@@ -7,7 +7,7 @@ use silka::core::view::item;
 use silka::prelude::*;
 use studio_model::{Scope, Value};
 
-use super::data::{empty_box, Rows};
+use super::data::{empty_box, noticed, Rows};
 use super::look::{color, icon_named, label_text};
 use super::{number_of, text_of, truthy};
 use crate::parts::Part;
@@ -41,6 +41,7 @@ pub(super) fn chart(session: &Session, part: &Rc<Part>, place: &Place) -> View {
         loading,
         problem,
         source,
+        notice,
         ..
     } = session.rows_of(part, place);
     let title = text_of(session, part, place, "title");
@@ -49,7 +50,15 @@ pub(super) fn chart(session: &Session, part: &Rc<Part>, place: &Place) -> View {
     }
     let category = text_of(session, part, place, "category");
     let format = text_of(session, part, place, "format");
-    let rows: Vec<Value> = all.as_ref().clone();
+    let mut rows: Vec<Value> = all.as_ref().clone();
+    if truthy(session, part, place, "add_up") {
+        let share = text_of(session, part, place, "value");
+        let numbers: Vec<&str> = match part.kind.as_str() {
+            "pie_chart" => vec![&share],
+            _ => part.series.iter().map(|one| one.field.as_str()).collect(),
+        };
+        rows = studio_model::catalog::add_up(rows, &category, &numbers);
+    }
     let name = {
         let category = category.clone();
         let session = session.clone();
@@ -77,7 +86,7 @@ pub(super) fn chart(session: &Session, part: &Rc<Part>, place: &Place) -> View {
         if session.is_design() {
             chart = chart.animated(false);
         }
-        chart.into()
+        noticed(chart.into(), &notice)
     };
     if part.kind == "pie_chart" {
         let field = text_of(session, part, place, "value");
@@ -118,7 +127,10 @@ pub(super) fn chart(session: &Session, part: &Rc<Part>, place: &Place) -> View {
                 series.title.clone()
             };
             chart = chart.y_opt(title, move |row| amount(row, &field));
-            if let Some(ink) = series.color.as_deref().and_then(color) {
+            // One series has the color of the application; more need several.
+            let usual = (part.series.len() == 1).then_some("accent");
+            let ink = series.color.as_deref().or(usual);
+            if let Some(ink) = ink.and_then(color) {
                 chart = chart.color(index, ink);
             }
         }

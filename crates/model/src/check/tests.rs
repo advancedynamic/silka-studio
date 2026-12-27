@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::action::Tone;
+use crate::database::{DatabaseEngine, DatabaseQuery};
 use crate::document::{Formula, Record, Size, ThemeSettings, Variable, VariableKind};
 use crate::formula::{resolve, resolve_template, Moment, Scope};
 use crate::source::{Header, HeaderValue, QueryItem, RestSource};
@@ -653,4 +654,170 @@ fn key_figures_of_the_templates_are_right() {
         }
     });
     assert_eq!(shown, ["3", "2", "5", "1954.75"]);
+}
+
+/// Adds the data of a shop, after a change.
+fn with_shop(
+    change: impl FnOnce(&mut DataSource, &mut DatabaseSource),
+) -> impl FnOnce(&mut Project) {
+    move |project| {
+        let mut base = DatabaseSource {
+            table: "orders".into(),
+            password: "shop password".into(),
+            read_only: true,
+            ..DatabaseSource::new(DatabaseEngine::Postgres, "db.example.com", "shop", "ana")
+        };
+        let mut source = DataSource::new("shop", SourceKind::Sample(Default::default()));
+        source.fields = vec![crate::source::Field::new(
+            "total",
+            "Total",
+            VariableKind::Number,
+        )];
+        change(&mut source, &mut base);
+        source.kind = SourceKind::Database(base);
+        project.sources.push(source);
+    }
+}
+
+#[test]
+fn databases() {
+    use Severity::{Error, Warning};
+    type Change = fn(&mut DataSource, &mut DatabaseSource);
+    assert_eq!(after(with_shop(|_, _| {})), []);
+    let shop = || Spot::Source("shop".into());
+    let wrong: [(Severity, &str, Change); 14] = [
+        (Error, "has no server", |_, base| base.host.clear()),
+        (Error, "is not the name of a server", |_, base| {
+            base.host = "https://db.example.com/x".into()
+        }),
+        (Error, "which database", |_, base| base.database.clear()),
+        (Error, "has no user", |_, base| {
+            base.user = DatabaseUser::Fixed(String::new())
+        }),
+        (Warning, "that “ana” may do", |_, base| {
+            base.read_only = false
+        }),
+        (Error, "has no name", |_, base| base.password.clear()),
+        (Error, "over the internet unprotected", |_, base| {
+            base.encryption = Encryption::Off
+        }),
+        (Warning, "on the same network", |_, base| {
+            base.host = "192.168.1.5".into();
+            base.encryption = Encryption::Off;
+        }),
+        (Error, "The certificate of “shop”", |_, base| {
+            base.encryption = Encryption::ServerCertificate("../ca.pem".into())
+        }),
+        (Warning, "no table and no query", |_, base| {
+            base.table.clear()
+        }),
+        (Error, "uses “:total”, which has no value", |_, base| {
+            base.queries = vec![DatabaseQuery::new(
+                "big",
+                "SELECT * FROM a WHERE t > :total",
+            )]
+        }),
+        (Warning, "does not use “:total”", |_, base| {
+            base.queries = vec![DatabaseQuery::new("all", "SELECT 1").parameter("total", 1.0)]
+        }),
+        (Error, "is marked as one that only reads", |_, base| {
+            base.queries = vec![DatabaseQuery::new("wipe", "DELETE FROM a")]
+        }),
+        (Error, "only allows reading", |_, base| {
+            base.queries = vec![DatabaseQuery::new("wipe", "DELETE FROM a").changes_data()]
+        }),
+    ];
+    for (severity, message, change) in wrong {
+        expect(severity, message, shop(), with_shop(change));
+    }
+    expect(Warning, "has no key", shop(), |project| {
+        with_shop(|source, base| {
+            source.key_field.clear();
+            base.read_only = false;
+        })(project)
+    });
+}
+
+#[test]
+fn what_a_web_service_is_sent() {
+    use crate::source::{BodyKind, Method, Operation, Purpose};
+    let send = |change: fn(&mut Operation)| {
+        move |project: &mut Project| {
+            let mut rest = RestSource {
+                base_url: "https://api.example.com".into(),
+                ..RestSource::default()
+            };
+            let mut add = Operation::new("add", Purpose::Create, Method::Post, "/people")
+                .body_kind(BodyKind::Multipart);
+            add.body = Value::record([("photo", Value::formula("input.photo"))]);
+            add.files = vec!["photo".into()];
+            change(&mut add);
+            rest.operations.push(add);
+            project
+                .sources
+                .push(DataSource::new("people", SourceKind::Rest(rest)));
+        }
+    };
+    let spot = || Spot::Source("people".into());
+    assert_eq!(after(send(|_| {})), []);
+    assert_eq!(
+        after(send(
+            |add| add.query = vec![QueryItem::secret("key", "api key")]
+        )),
+        []
+    );
+    expect(
+        Severity::Error,
+        "The secret “key” in “add” has no name",
+        spot(),
+        send(|add| add.query = vec![QueryItem::secret("key", " ")]),
+    );
+    let not_sent = "The file “photo” of “add” is not sent";
+    let (warning, json) = (Severity::Warning, BodyKind::Json);
+    assert_eq!(json, BodyKind::default());
+    expect(
+        warning,
+        not_sent,
+        spot(),
+        send(|add| add.body_kind = BodyKind::Json),
+    );
+    expect(
+        warning,
+        not_sent,
+        spot(),
+        send(|add| add.body = Value::record([("name", "Ana")])),
+    );
+}
+
+#[test]
+fn signing_in_with_the_browser() {
+    use crate::source::OAuth;
+    let with = |change: fn(&mut OAuth)| {
+        move |project: &mut Project| {
+            let mut oauth = OAuth::new(
+                "https://a.example.com/in",
+                "https://a.example.com/token",
+                "app",
+            );
+            change(&mut oauth);
+            let sign_in = project.sign_in.as_mut().unwrap();
+            // The browser does it: no operation, and the answer is a standard one.
+            sign_in.operation.clear();
+            sign_in.token_path.clear();
+            sign_in.oauth = Some(oauth);
+        }
+    };
+    assert_eq!(after(with(|_| {})), []);
+    for (message, change) in [
+        (
+            "The page for signing in is not",
+            (|oauth| oauth.authorize_url = "http://a.example.com".into()) as fn(&mut OAuth),
+        ),
+        ("gives the token is not", |oauth| oauth.token_url.clear()),
+        ("does not know this application", |oauth| {
+            oauth.client_id.clear()
+        }),
+    ] {
+        expect(Severity::Error, message, Spot::SignIn, with(change));
+    }
 }

@@ -2,6 +2,7 @@
 
 use chrono::{Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
 
+use super::words::words;
 use crate::value::number_text;
 
 /// A date and time on the clock of the user.
@@ -136,33 +137,32 @@ pub(super) fn add(
     Ok((moved, with_time))
 }
 
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-const DAYS: [&str; 7] = [
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday",
-];
-
 /// A pattern for a number, by name or written out. `None` when `style` is
 /// neither.
-pub(super) fn number(value: f64, style: &str, currency: &str) -> Option<String> {
+pub(super) fn number(value: f64, style: &str, currency: &str, language: &str) -> Option<String> {
+    let english = number_in_english(value, style, currency)?;
+    let words = words(language);
+    if (words.group, words.point) == (",", ".") {
+        return Some(english);
+    }
+    // The sign of the currency can have a point of its own, as `Rp.` has.
+    let start = if style.trim().eq_ignore_ascii_case("currency") {
+        english.find(currency).map_or(0, |at| at + currency.len())
+    } else {
+        0
+    };
+    let mut out = english[..start].to_string();
+    for c in english[start..].chars() {
+        match c {
+            ',' => out.push_str(words.group),
+            '.' => out.push_str(words.point),
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+fn number_in_english(value: f64, style: &str, currency: &str) -> Option<String> {
     let named = style.trim().to_lowercase();
     let sign = if value < 0.0 { "-" } else { "" };
     let size = value.abs();
@@ -257,12 +257,17 @@ fn digits(size: f64, decimals: usize, group: bool) -> String {
 }
 
 /// A date in a style, by name or as a pattern. `None` when `style` is neither.
-pub(super) fn date(time: NaiveDateTime, style: &str) -> Option<String> {
+pub(super) fn date(time: NaiveDateTime, style: &str, language: &str) -> Option<String> {
+    let words = words(language);
+    let named = |pattern: &str| {
+        let pattern = pattern.replace("d ", &format!("d{} ", words.after_day));
+        date(time, &pattern, language)
+    };
     match style.trim().to_lowercase().as_str() {
-        "date" => return date(time, "d MMM yyyy"),
-        "long date" => return date(time, "EEEE, d MMMM yyyy"),
-        "time" => return date(time, "HH:mm"),
-        "date and time" | "datetime" => return date(time, "d MMM yyyy, HH:mm"),
+        "date" => return named("d MMM yyyy"),
+        "long date" => return named("EEEE, d MMMM yyyy"),
+        "time" => return named("HH:mm"),
+        "date and time" | "datetime" => return named("d MMM yyyy, HH:mm"),
         _ => {}
     }
     let mut out = String::new();
@@ -272,19 +277,19 @@ pub(super) fn date(time: NaiveDateTime, style: &str) -> Option<String> {
         let run = rest.len() - rest.trim_start_matches(first).len();
         let (token, after) = rest.split_at(run);
         rest = after;
-        let month = MONTHS[time.month0() as usize];
-        let day = DAYS[time.weekday().num_days_from_monday() as usize];
+        let month = time.month0() as usize;
+        let day = time.weekday().num_days_from_monday() as usize;
         let text = match token {
             "yyyy" | "YYYY" => format!("{:04}", time.year()),
             "yy" | "YY" => format!("{:02}", time.year() % 100),
-            "MMMM" => month.to_string(),
-            "MMM" => month[..3].to_string(),
+            "MMMM" => words.months[month].to_string(),
+            "MMM" => words.short_months[month].to_string(),
             "MM" => format!("{:02}", time.month()),
             "M" => time.month().to_string(),
             "dd" | "DD" => format!("{:02}", time.day()),
             "d" | "D" => time.day().to_string(),
-            "EEEE" => day.to_string(),
-            "EEE" => day[..3].to_string(),
+            "EEEE" => words.days[day].to_string(),
+            "EEE" => words.short_days[day].to_string(),
             "HH" => format!("{:02}", time.hour()),
             "H" => time.hour().to_string(),
             "mm" => format!("{:02}", time.minute()),

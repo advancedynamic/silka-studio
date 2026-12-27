@@ -2,7 +2,7 @@
 //! in the background.
 
 use std::any::TypeId;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -30,8 +30,9 @@ pub struct Question {
 #[derive(Clone)]
 struct Asked {
     question: Question,
-    /// Set for a question that is answered with a text, such as a password.
-    typed: Option<Signal<String>>,
+    /// Set for a question that is answered with a text, and whether that is
+    /// hidden like a password.
+    typed: Option<(Signal<String>, bool)>,
     reply: Rc<std::cell::RefCell<Option<Reply<bool>>>>,
 }
 
@@ -50,6 +51,8 @@ pub struct Ui {
     /// The last question stays visible while its window fades out.
     asking: Signal<bool>,
     running: Signal<HashSet<(TypeId, String)>>,
+    /// The files the person chose since the window opened.
+    chosen: Signal<BTreeSet<String>>,
 }
 
 impl Ui {
@@ -60,6 +63,7 @@ impl Ui {
             asked: rt.signal(None),
             asking: rt.signal(false),
             running: rt.signal(HashSet::new()),
+            chosen: rt.signal(BTreeSet::new()),
         }
     }
 
@@ -113,15 +117,28 @@ impl Ui {
             .spawn_blocking(|_| (), move |()| self.run(event));
     }
 
+    /// Starts steps with the next frame, also when the same ones still run. They
+    /// tell about a failure themselves.
+    pub fn start_soon(self, steps: impl Future<Output = ()> + 'static) {
+        self.tools()
+            .tasks
+            .spawn_blocking(|_| (), move |()| steps::start(steps));
+    }
+
     /// Does slow work on another thread and gives its result.
     pub async fn background<T: Send + 'static>(
         self,
         work: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (reply, answer) = answer();
-        self.tools()
-            .tasks
-            .spawn_blocking(move |_| work(), move |result| reply.send(result));
+        self.tools().tasks.spawn_blocking(
+            move |_| {
+                // Also work that breaks has an end: someone waits for it.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .unwrap_or_else(|_| Err(Error("Something went wrong. Try again.".into())))
+            },
+            move |result| reply.send(result),
+        );
         answer
             .await
             .unwrap_or_else(|| Err(Error("This stopped before it was done.".into())))
@@ -139,17 +156,28 @@ impl Ui {
         answer.await.unwrap_or(false)
     }
 
-    /// Asks for a text that nobody else may read. `None` when cancelled.
-    pub async fn ask_secret(self, question: Question, typed: Signal<String>) -> Option<String> {
+    /// Takes the question away as if it was cancelled.
+    pub fn close_question(self) {
+        self.reply(false);
+    }
+
+    /// Asks for a text. `None` when cancelled. A `hidden` one is a secret that
+    /// nobody else may read.
+    pub async fn ask_text(
+        self,
+        question: Question,
+        typed: Signal<String>,
+        hidden: bool,
+    ) -> Option<String> {
         let (reply, answer) = answer();
         typed.set(String::new());
-        self.ask(question, Some(typed), reply);
+        self.ask(question, Some((typed, hidden)), reply);
         let agreed = answer.await.unwrap_or(false);
         // The secret does not stay in the input.
         Some(typed.replace(String::new())).filter(|text| agreed && !text.is_empty())
     }
 
-    fn ask(self, question: Question, typed: Option<Signal<String>>, reply: Reply<bool>) {
+    fn ask(self, question: Question, typed: Option<(Signal<String>, bool)>, reply: Reply<bool>) {
         self.asked.set(Some(Asked {
             question,
             typed,
@@ -193,9 +221,16 @@ impl Ui {
         if !extensions.is_empty() {
             dialog = dialog.filter("Files", &extensions);
         }
-        self.tools()
-            .files
-            .pick_file(dialog, move |path| chosen(path.display().to_string()));
+        self.tools().files.pick_file(dialog, move |path| {
+            let path = path.display().to_string();
+            self.chosen.update(|all| all.insert(path.clone()));
+            chosen(path);
+        });
+    }
+
+    /// The files the person chose. No other file may be sent anywhere.
+    pub fn chosen_files(self) -> BTreeSet<String> {
+        self.chosen.peek()
     }
 
     /// Opens a web page or a new mail in the program the person uses for it.
@@ -246,11 +281,11 @@ impl Ui {
         if !question.text.is_empty() {
             window = window.message(question.text);
         }
-        if let Some(typed) = asked.typed {
+        if let Some((typed, hidden)) = asked.typed {
             window = window.content(
                 text_field(typed.get())
-                    .label("Secret")
-                    .masked(true)
+                    .label(if hidden { "Secret" } else { "Name" })
+                    .masked(hidden)
                     .on_change(move |text| typed.set(text.to_string())),
             );
         }

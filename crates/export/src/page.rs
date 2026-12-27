@@ -2262,6 +2262,12 @@ impl<'a> PageCode<'a> {
                 "“Category” is a formula, which the export leaves out.",
             );
         }
+        if self.constant_truth(at, "add_up") != Some(false) {
+            self.report(
+                Some(at),
+                "“Add up same names” is not exported: the chart shows every row by itself.",
+            );
+        }
         let start = match kind {
             "bar_chart" => "bar_chart(rows)".to_string(),
             "pie_chart" => self.either(env, at, "donut", "donut_chart(rows)", "pie_chart(rows)"),
@@ -2290,6 +2296,7 @@ impl<'a> PageCode<'a> {
             }
             Series::list_from(&node.node.prop("series"))
         };
+        let is_single = series.len() == 1;
         for (index, series) in series.iter().enumerate() {
             let value = field(&series.field).maybe_float();
             let row_name = if uses(&value.text, "row") { "row" } else { "_" };
@@ -2303,7 +2310,9 @@ impl<'a> PageCode<'a> {
                 quoted(title),
                 value.text
             ));
-            if let Some(color) = series.color.as_deref().and_then(paint) {
+            // As in the player: a single series has the color of the application.
+            let usual = is_single.then_some("accent");
+            if let Some(color) = series.color.as_deref().or(usual).and_then(paint) {
                 let color = match color {
                     Paint::Token(token) => {
                         format!("ColorToken::{token}.resolve(&active_theme())")

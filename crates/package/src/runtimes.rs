@@ -322,7 +322,7 @@ impl Runtimes {
                     file.set_len(from)?;
                     file.seek(SeekFrom::Start(from))?;
                     done = from;
-                    total = length.map_or(0, |length| from + length);
+                    total = length.map_or(0, |length| from.saturating_add(length));
                 }
                 Event::Bytes(bytes) => {
                     file.write_all(bytes)?;
@@ -683,6 +683,30 @@ mod tests {
         files::write(&part, &[9; 500]).unwrap();
         assert_eq!(get(&runtimes).unwrap(), expected);
         assert!(server.asked()[1].ends_with("Some(500)"));
+    }
+
+    #[test]
+    fn a_server_that_promises_too_much_is_an_error_and_not_a_crash() {
+        let player = long_player();
+        let expected = player.clone();
+        let server = Server::new(move |path, from, stream| {
+            if path == SUMS {
+                let sums = sums(&player);
+                reply(stream, "200 OK", sums.len(), sums.as_bytes());
+            } else {
+                let from = from.unwrap_or(0) as usize;
+                let head = format!("206 Partial Content\r\nContent-Range: bytes {from}-");
+                reply(stream, &head, usize::MAX, &player[from..from + 100]);
+            }
+        });
+        let work = WorkFolder::new().unwrap();
+        let runtimes = quick(&server.address, work.path());
+        let sum = hex(&Sha256::digest(&expected));
+        let folder = runtimes.cache_folder().unwrap();
+        let part = folder.join(format!("silka-player-linux-x64.{}.part", &sum[..16]));
+        files::write(&part, &expected[..500]).unwrap();
+        assert!(get(&runtimes).is_err());
+        assert!(!runtimes.is_here(TARGET));
     }
 
     #[test]

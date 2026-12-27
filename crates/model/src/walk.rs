@@ -25,6 +25,8 @@ pub enum Spot {
     /// A data source, by name.
     Source(String),
     SignIn,
+    /// The languages and their translations.
+    Languages,
 }
 
 /// Where a formula was found.
@@ -146,6 +148,13 @@ pub(crate) fn source_texts(source: &mut DataSource, visit: &mut Visit<'_>) {
         per_row: false,
         in_action: false,
     };
+    if let SourceKind::Database(database) = &mut source.kind {
+        for query in &mut database.queries {
+            for parameter in &mut query.parameters {
+                value_texts(&mut parameter.value, true, &place, visit);
+            }
+        }
+    }
     if let SourceKind::Rest(rest) = &mut source.kind {
         for header in &mut rest.headers {
             if let HeaderValue::Text(text) = &mut header.value {

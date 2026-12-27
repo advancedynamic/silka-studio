@@ -31,7 +31,11 @@ impl WorkFolder {
     pub fn new() -> Result<Self, BuildError> {
         let path = std::env::temp_dir().join(format!("silka-studio-{}", unique()));
         fs::create_dir_all(std::env::temp_dir()).map_err(at(&path))?;
-        fs::create_dir(&path).map_err(at(&path))?;
+        // The project is in it, and others may use this computer.
+        let mut maker = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut maker, 0o700);
+        maker.create(&path).map_err(at(&path))?;
         Ok(Self(path))
     }
 
@@ -180,5 +184,14 @@ mod tests {
         write(&path.join("a/b/c"), b"x").unwrap();
         drop(work);
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_users_of_the_computer_cannot_look_into_a_build() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = WorkFolder::new().unwrap();
+        let mode = fs::metadata(work.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 }

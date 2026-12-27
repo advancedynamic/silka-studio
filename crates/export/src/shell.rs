@@ -4,6 +4,7 @@
 use studio_model::{Appearance, Navigation, Preset, SourceKind, Value, VariableKind};
 
 use crate::code::{number, quoted, Code, Ty};
+use crate::kit;
 use crate::lower::Env;
 use crate::page::{comment, icon_name, mentions, paint, Paint};
 use crate::plan::{Plan, VariablePlan};
@@ -234,7 +235,8 @@ pub fn pages(plan: &Plan<'_>, all: &[PageParts]) -> String {
     out
 }
 
-pub fn data(plan: &Plan<'_>) -> String {
+/// `followed` are the sources that load again by themselves.
+pub fn data(plan: &Plan<'_>, followed: &[&str]) -> String {
     let mut out = String::from("\n");
     let mut modules: Vec<&str> = plan
         .sources
@@ -262,7 +264,9 @@ pub fn data(plan: &Plan<'_>) -> String {
             ));
         }
         forget.push_str(&match source.source.kind {
-            SourceKind::Rest(_) => format!("self.{ident}.forget();\n"),
+            SourceKind::Rest(_) | SourceKind::Database(_) => {
+                format!("self.{ident}.forget();\n")
+            }
             _ => format!("self.{ident}.select(None);\n"),
         });
     }
@@ -275,6 +279,16 @@ pub fn data(plan: &Plan<'_>) -> String {
         out.push_str(&format!(
             "\n/// Forgets what may only be seen by the person who signed in.\n\
              pub fn forget(self) {{\n{forget}}}\n"
+        ));
+    }
+    if !followed.is_empty() {
+        let follow: String = followed
+            .iter()
+            .map(|ident| format!("self.{ident}.follow(app);\n"))
+            .collect();
+        out.push_str(&format!(
+            "\n/// Loads rows again when something they are asked for with has changed.\n\
+             pub fn follow(self, app: App) {{\n{follow}}}\n"
         ));
     }
     out.push_str("}\n");
@@ -331,12 +345,16 @@ pub fn state(plan: &Plan<'_>, parts: &StateParts) -> String {
     let mut before = String::new();
     if sign_in.is_some() {
         fields.push_str("/// The page to show after signing in.\nwanted: Signal<Option<Page>>,\npub session: Session,\n");
-        before.push_str("let session = Session::new(rt, &place);\n");
+        before.push_str("let session = Session::new(rt, &place, empty_token);\n");
         starts.push_str("session,\n");
     }
     if plan.has_secrets() {
         fields.push_str("pub secrets: Secrets,\n");
         starts.push_str("secrets: Secrets::new(rt, place.live),\n");
+    }
+    if plan.has_databases() {
+        fields.push_str("pub servers: Servers,\n");
+        starts.push_str("servers: Servers::new(rt),\n");
     }
     if !plan.variables.is_empty() {
         fields.push_str("pub vars: Variables,\n");
@@ -538,25 +556,69 @@ pub fn state(plan: &Plan<'_>, parts: &StateParts) -> String {
         } else {
             "if let Some(page) = self.wanted.replace(None) {\nself.show(page);\n}\n"
         };
-        let token = if settings.prefix.is_empty() {
-            "token".to_string()
-        } else {
-            let prefix = quoted(&settings.prefix.replace('{', "{{").replace('}', "}}"));
-            format!("format!(\"{}{{token}}\")", &prefix[1..prefix.len() - 1])
+        let mut token = format!(
+            "SignInToken::new({}, {})",
+            quoted(settings.header.trim()),
+            quoted(&settings.prefix)
+        );
+        let call = sign_in
+            .function
+            .as_ref()
+            .map(|function| format!("crate::data::{module}::{function}(self, input).await"));
+        let (doc, input, work) = match &settings.oauth {
+            Some(oauth) => {
+                token.push_str(".renewed_at(SIGN_IN.token, SIGN_IN.client)");
+                let port = oauth
+                    .port
+                    .map_or("None".into(), |port| format!("Some({port})"));
+                functions.push_str(&format!(
+                    "\n/// How people sign in, in the browser.\nconst SIGN_IN: OAuth = OAuth {{\n\
+                     page: {},\ntoken: {},\nclient: {},\nscopes: {},\nport: {port},\n}};\n",
+                    quoted(oauth.authorize_url.trim()),
+                    quoted(oauth.token_url.trim()),
+                    quoted(oauth.client_id.trim()),
+                    quoted(oauth.scopes.trim()),
+                ));
+                let answer = match &call {
+                    Some(call) => format!(
+                        "// The person is asked for with the new token.\n\
+                         self.session.entering(Some(token.clone()));\nlet answer = {call};\n\
+                         self.session.entering(None);\nlet answer = answer?;\n"
+                    ),
+                    None => "let answer = Value::Empty;\n".to_string(),
+                };
+                (
+                    "Signs in with the browser, and gives the\n/// person.",
+                    if call.is_some() { "input" } else { "_input" },
+                    format!(
+                        "let token = Arc::new(empty_token());\n\
+                         SIGN_IN.sign_in(self, token.clone()).await?;\n{answer}\
+                         if !self.session.sign_in_with(token, &answer, &places, stay)? {{\n"
+                    ),
+                )
+            }
+            None => (
+                "Asks the web service to sign in with what was entered, and gives the\n/// person.",
+                "input",
+                format!(
+                    "let answer = {}?;\nif !self.session.sign_in(&answer, &places, stay)? {{\n",
+                    call.unwrap_or_default()
+                ),
+            ),
         };
+        functions.push_str(&format!(
+            "\n/// How the token of the person is sent.\nfn empty_token() -> SignInToken {{\n{token}\n}}\n"
+        ));
         out.push_str(&format!(
-            "\n/// Asks the web service to sign in with what was entered, and gives the\n\
-             /// person. `stay` keeps them signed in on this computer.\n\
-             pub async fn sign_in(self, input: Value, stay: bool) -> Result<Value> {{\n\
+            "\n/// {doc} `stay` keeps them signed in on this computer.\n\
+             pub async fn sign_in(self, {input}: Value, stay: bool) -> Result<Value> {{\n\
              let places = Places {{\ntoken: {},\nuser: {},\nroles: {},\n}};\n\
-             let answer = crate::data::{module}::{}(self, input).await?;\n\
-             if !self.session.sign_in(&answer, &places, stay)? {{\n\
+             {work}\
              self.ui.tell(ToastTone::Warning, \"You will have to sign in again next time.\");\n}}\n\
              self.data.forget();\n{reload}Ok(self.session.person())\n}}\n",
             quoted(&settings.token_path),
             quoted(&settings.user_path),
             quoted(&settings.roles_path),
-            sign_in.function,
         ));
         let clear = if parts.has_pages_state {
             "self.pages.clear();\n"
@@ -570,14 +632,18 @@ pub fn state(plan: &Plan<'_>, parts: &StateParts) -> String {
              /// in to: nobody else may see the token.\n\
              pub fn authorized(self, request: Request) -> Request {{\n\
              match self.session.token() {{\n\
-             Some(token) => request.token({}, {token}, Self::sign_in_expired),\n\
+             Some(token) => request.token(token, Self::token_changed),\n\
              None => request,\n}}\n}}\n\
-             \nfn sign_in_expired(self) {{\nif self.session.signed_in() {{\n\
+             \n/// The web service renewed the token, or no longer accepts it.\n\
+             fn token_changed(self, token: &Arc<SignInToken>, refused: bool) {{\n\
+             if !self.session.has(token) {{\n\
+             // Somebody else has signed in meanwhile.\nreturn;\n}}\n\
+             if refused {{\n\
              let page = self.page.peek();\nself.sign_out();\nself.wanted.set(Some(page));\n\
              let message = \"Your sign-in has expired. Sign in again to continue.\";\n\
-             self.ui.tell(ToastTone::Warning, message);\n}}\n}}\n",
+             self.ui.tell(ToastTone::Warning, message);\n}} else {{\n\
+             self.session.keep();\n}}\n}}\n",
             sign_in.page,
-            quoted(&settings.header),
         ));
     }
     out.push_str("}\n");
@@ -626,6 +692,8 @@ pub struct AppParts {
     pub icon: Option<String>,
     pub overlays: bool,
     pub opened: bool,
+    /// Some rows are loaded again by themselves.
+    pub follows: bool,
 }
 
 /// `app.rs`: the window and its menu.
@@ -678,6 +746,11 @@ pub fn app(plan: &Plan<'_>, parts: &AppParts) -> String {
     } else {
         "custom::window_opened(app);\n"
     };
+    let follow = if parts.follows {
+        "app.data.follow(app);\n"
+    } else {
+        ""
+    };
     // A component for each page, so that a page starts at its top.
     let body = "component(page.title(), move |_| page.view(app))";
     let above = if parts.overlays {
@@ -729,7 +802,7 @@ pub fn app(plan: &Plan<'_>, parts: &AppParts) -> String {
          \n/// The window with its settings. `place` is where it keeps its data.\n\
          pub fn window(place: Place) -> silka::App {{\n{chain}\n}}\n\
          \n/// What the window shows.\npub fn view(cx: &BuildCtx) -> View {{\n\
-         let app: App = cx.expect_env();\nif app.ui.connect(cx) {{\n{first}}}\n\
+         let app: App = cx.expect_env();\nif app.ui.connect(cx) {{\n{first}}}\n{follow}\
          let page = app.page.get();\n{window_code}\
          for overlay in {above} {{\nwindow = window.overlay(overlay);\n}}\nwindow.into()\n}}\n{menu}",
         quoted(&project.id),
@@ -791,6 +864,9 @@ pub struct CargoParts<'a> {
     pub silka: &'a SilkaSource,
     pub rest: bool,
     pub table: bool,
+    /// Signing in with the browser.
+    pub browser: bool,
+    pub database: bool,
 }
 
 pub fn cargo(parts: &CargoParts<'_>) -> String {
@@ -820,7 +896,21 @@ pub fn cargo(parts: &CargoParts<'_>) -> String {
     out.push_str("serde_json = \"1\"\n");
     out.push_str(&silka(""));
     if parts.rest {
-        out.push_str("# Requests to web services.\nureq = \"3\"\n");
+        out.push_str("# Requests to web services, with the certificates this computer trusts.\n");
+        out.push_str(&kit::dependency("ureq"));
+    }
+    if parts.browser {
+        out.push_str(
+            "# Random numbers and checksums, for signing in with the browser.\naws-lc-rs = \"1\"\n",
+        );
+    }
+    if parts.database {
+        out.push_str(
+            "# Database servers. All of it is written in Rust, with encrypted connections.\n",
+        );
+        for name in kit::DATABASE_CRATES {
+            out.push_str(&kit::dependency(name));
+        }
     }
     out.push_str("\n[dev-dependencies]\n# Adds `App::test`, which clicks and types without opening a window.\n");
     out.push_str(&silka(", features = [\"testing\"]"));

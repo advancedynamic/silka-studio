@@ -114,13 +114,6 @@ fn the_project_is_found_where_it_can_be() {
     // Nothing anywhere.
     assert_eq!(name(None), Err(LoadError::None));
 
-    // At the end of the program itself.
-    let pack = packed(&named("Appended"), &source);
-    let mut bytes = std::fs::read(&program).unwrap();
-    bytes.extend(appendix(&pack));
-    std::fs::write(&program, bytes).unwrap();
-    assert_eq!(name(None).unwrap(), "Appended");
-
     // Next to the program, and before that in the bundle.
     let pack = packed(&named("Beside"), &source);
     std::fs::write(bundle.join("project.pack"), pack).unwrap();
@@ -128,6 +121,14 @@ fn the_project_is_found_where_it_can_be() {
     let pack = packed(&named("Bundled"), &source);
     std::fs::write(resources.join("project.pack"), pack).unwrap();
     assert_eq!(name(None).unwrap(), "Bundled");
+
+    // At the end of the program itself: a file beside it does not replace what
+    // was built and signed as one.
+    let plain = std::fs::read(&program).unwrap();
+    let pack = packed(&named("Appended"), &source);
+    let bytes = [plain.clone(), appendix(&pack)].concat();
+    std::fs::write(&program, bytes).unwrap();
+    assert_eq!(name(None).unwrap(), "Appended");
 
     // What the person asks for comes first, even when it cannot be opened.
     packed(&named("Asked"), &source);
@@ -139,6 +140,10 @@ fn the_project_is_found_where_it_can_be() {
     assert!(matches!(name(Some(&other)), Err(LoadError::Damaged(why)) if !why.is_empty()));
 
     // A damaged pack is said to be one and nothing else is opened instead.
+    let half = [plain.clone(), appendix(&pack)[pack.len() / 2..].to_vec()].concat();
+    std::fs::write(&program, half).unwrap();
+    assert!(matches!(name(None), Err(LoadError::Damaged(_))));
+    std::fs::write(&program, plain).unwrap();
     let place = resources.join("project.pack");
     let mut pack = std::fs::read(&place).unwrap();
     let middle = pack.len() / 2;

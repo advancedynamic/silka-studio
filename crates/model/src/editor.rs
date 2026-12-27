@@ -17,6 +17,7 @@ use crate::document::{
     validate, validate_page, validate_settings, Broken, Edges, Formula, Layout, Navigation, Node,
     NodeId, Page, PageId, Project, Size, ThemeSettings, Value, Variable, WindowSettings,
 };
+use crate::language::{self, Languages};
 use crate::names::{clean_name, free_name, is_name};
 use crate::paths::{is_page_id, page_id_from};
 use crate::source::{exposed_secrets, value_has_secret, DataSource, SignIn};
@@ -141,6 +142,10 @@ pub enum Edit {
     /// gets into a file: see [`crate::source::exposed_secrets`].
     SetSources {
         sources: Vec<DataSource>,
+    },
+    /// Changes which languages there are, or their translations.
+    SetLanguages {
+        languages: Languages,
     },
     /// Renames a variable everywhere it is used.
     RenameVariable {
@@ -542,6 +547,44 @@ impl Editor {
 
     /// Works out a change without making it. `None` when it changes nothing.
     fn prepare(&self, edit: Edit) -> Result<Option<Ready>, EditError> {
+        let renamed = match &edit {
+            _ if self.project.languages.others.is_empty() => None,
+            Edit::SetProp { .. }
+            | Edit::SetEvent { .. }
+            | Edit::UpdatePage { .. }
+            | Edit::UpdateProject { .. } => Some(HashMap::new()),
+            Edit::RenameVariable { from, to } | Edit::RenameSource { from, to } => {
+                Some(HashMap::from([(from.clone(), clean_name(to))]))
+            }
+            Edit::RenameNode { page, node, name } => {
+                let old = self.node(page, node)?.name.clone();
+                Some(HashMap::from([(old, clean_name(name))]))
+            }
+            _ => None,
+        };
+        let ready = self.prepare_edit(edit)?;
+        Ok(match (ready, renamed) {
+            (Some(ready), Some(renamed)) => Some(self.with_translations(ready, &renamed)),
+            (ready, _) => ready,
+        })
+    }
+
+    /// Makes the translations follow a change of the texts.
+    fn with_translations(&self, mut ready: Ready, renamed: &HashMap<String, String>) -> Ready {
+        let mut after = self.project.clone();
+        // Swapping twice puts the part back as it was.
+        ready.part.swap(&mut after);
+        let languages = after.languages.clone();
+        language::follow(&self.project, &mut after, renamed);
+        if after.languages == languages {
+            ready.part.swap(&mut after);
+        } else {
+            ready.part = Part::Whole(Box::new(after));
+        }
+        ready
+    }
+
+    fn prepare_edit(&self, edit: Edit) -> Result<Option<Ready>, EditError> {
         match edit {
             Edit::InsertNode {
                 page,
@@ -842,6 +885,12 @@ impl Editor {
                 let typing = typing("sources", &self.project.sources, &sources);
                 self.on_head("Change data".into(), typing, |head| {
                     head.sources = sources;
+                })
+            }
+            Edit::SetLanguages { languages } => {
+                let typing = typing("languages", &self.project.languages, &languages);
+                self.on_head("Change the languages".into(), typing, |head| {
+                    head.languages = languages;
                 })
             }
             Edit::RenameVariable { from, to } => {

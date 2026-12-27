@@ -370,9 +370,13 @@ impl Studio {
         if !self.selection.peek_with(|s| s.iter().any(|n| n == id)) {
             self.select(vec![id.to_string()]);
         }
-        let studio = self.clone();
-        self.popup_at(at, self.component_menu(), move |id| {
-            studio.run(id);
+        let (studio, node) = (self.clone(), id.to_string());
+        let mut entries = self.canvas_menu(id);
+        entries.extend(self.component_menu());
+        self.popup_at(at, entries, move |id| {
+            if !studio.run_canvas_menu(id, &node) {
+                studio.run(id);
+            }
         });
     }
 

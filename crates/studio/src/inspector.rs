@@ -21,13 +21,15 @@ use studio_model::editor::Edit;
 use studio_model::names::{names_at, NameKind, NamePlace};
 use studio_model::store;
 use studio_model::style;
-use studio_model::{Formula, Value};
+use studio_model::{DataSource, Field, Formula, Value, VariableKind};
 
 use crate::area::area;
+use crate::canvas::columns_of;
 use crate::files::Pick;
 use crate::formula_field::{formula_field, FormulaInput, FormulaKind, FormulaPlace};
 use crate::icons::{kind_icon, named as named_icon};
 use crate::kit::*;
+use crate::languages::translation_of;
 use crate::studio::{RightTab, Studio};
 
 const MIXED: &str = "Different values";
@@ -105,6 +107,34 @@ impl Studio {
         if let Err(error) = self.set_prop(key, value, false) {
             self.say(ToastTone::Warning, error);
         }
+    }
+
+    /// Uses other data. What was chosen from the fields of the old data means
+    /// nothing for the new, so the fields that fit best are chosen again.
+    fn choose_source(&self, key: &str, name: &str) {
+        let edits = self.peek_page(|project, own| {
+            let source = project.source(name);
+            let page = self.page.peek();
+            let mut edits = Vec::new();
+            for node in &self.selection.peek() {
+                let mut set = |key: &str, value: Value| {
+                    edits.push(Edit::SetProp {
+                        page: page.clone(),
+                        node: node.clone(),
+                        key: key.into(),
+                        value,
+                    });
+                };
+                set(key, Value::text(name));
+                if let (Some(source), Some(node)) = (source, own.root.find(node)) {
+                    for (key, value) in fitting_fields(source, node) {
+                        set(key, value);
+                    }
+                }
+            }
+            edits
+        });
+        self.edit_all("Use other data", edits.unwrap_or_default());
     }
 
     pub fn change_layout(
@@ -629,7 +659,21 @@ fn prop_row(studio: &Studio, nodes: &[Node], prop: &'static PropSpec) -> View {
                 }),
             )
         }
-        _ => value_field(studio, prop, value.as_ref()),
+        _ => {
+            let field = value_field(studio, prop, value.as_ref());
+            let is_text = matches!(prop.editor, Editor::Text | Editor::LongText);
+            let translation = match nodes {
+                [node] if is_text => translation_of(studio, node, prop.key),
+                _ => None,
+            };
+            match translation {
+                Some(translation) => column([field, translation])
+                    .spacing(4.0)
+                    .cross(CrossAlign::Stretch)
+                    .into(),
+                None => field,
+            }
+        }
     };
     property_row(
         studio,
@@ -1077,6 +1121,62 @@ pub fn image_popup(
     .into()
 }
 
+/// What a table or a chart shows of data it did not have before. Nothing when
+/// what is chosen exists in the new data as well.
+fn fitting_fields(source: &DataSource, node: &Node) -> Vec<(&'static str, Value)> {
+    let known = source.known_fields();
+    let has = |name: &str| known.iter().any(|field| field == name);
+    let mut found = Vec::new();
+    match node.kind.as_str() {
+        "table" => {
+            let columns = Column::list_from(&node.prop("columns"));
+            let fits = columns.iter().any(|column| has(&column.field));
+            if !fits && !known.is_empty() {
+                found.push(("columns", Column::list_to(&columns_of(source))));
+            }
+        }
+        "bar_chart" | "line_chart" | "pie_chart" => {
+            let is_link = |name: &str| name == source.key_field || name.ends_with("_id");
+            let kinds = |kinds: &[VariableKind]| -> Vec<&Field> {
+                let of_kind = |f: &&Field| kinds.contains(&f.kind) && !is_link(&f.name);
+                source.fields.iter().filter(of_kind).collect()
+            };
+            let title = |field: &Field| match field.title.is_empty() {
+                true => field.name.clone(),
+                false => field.title.clone(),
+            };
+            let words = [VariableKind::Text, VariableKind::YesNo];
+            let days = [VariableKind::Date];
+            let names = match node.kind.as_str() {
+                "line_chart" => [kinds(&days), kinds(&words)].concat(),
+                _ => [kinds(&words), kinds(&days)].concat(),
+            };
+            if !has(&node.prop("category").to_text()) {
+                if let Some(field) = names.first() {
+                    found.push(("category", Value::text(&field.name)));
+                    // The same name often stands in many rows.
+                    found.push(("add_up", true.into()));
+                }
+            }
+            let numbers = kinds(&[VariableKind::Number]);
+            let first = numbers.first();
+            if node.kind == "pie_chart" {
+                if let Some(field) = first.filter(|_| !has(&node.prop("value").to_text())) {
+                    found.push(("value", Value::text(&field.name)));
+                }
+            } else {
+                let series = Series::list_from(&node.prop("series"));
+                if let Some(field) = first.filter(|_| !series.iter().any(|s| has(&s.field))) {
+                    let one = Series::new(&field.name, title(field));
+                    found.push(("series", Series::list_to(&[one])));
+                }
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
 fn source_popup(studio: &Studio, prop: &'static PropSpec, value: Option<&Value>) -> View {
     let names: Vec<_> = studio
         .peek(|p| p.sources.iter().map(|s| s.name.clone()).collect())
@@ -1115,7 +1215,7 @@ fn source_popup(studio: &Studio, prop: &'static PropSpec, value: Option<&Value>)
             }
             entries
         },
-        move |chosen| s.choose_prop(key, Some(Value::text(chosen))),
+        move |chosen| s.choose_source(key, chosen),
     )
     .into()
 }

@@ -1,32 +1,84 @@
 //! The page in the middle of the window, where components are dropped,
 //! selected and moved.
 //!
-//! [`page_view`] is the only part that knows how a component looks. For now it
-//! draws the boxes of [`crate::sketch`].
+//! The page is drawn by the runtime, in a [`Session`] that calls nothing and
+//! runs no actions, and in the theme of the project. What is selected or
+//! pointed at is drawn above it, so that neither builds the page again.
+//!
+//! - `look`: the session and the theme
+//! - `place`: where something that is dragged goes
+//! - `point`: the pointer and the keys
+//! - `size`: resizing components and the window around the page
+//! - `write`: typing a text where it stands
+
+mod look;
+mod place;
+mod point;
+mod size;
+mod write;
+
+use std::cell::{Cell, RefCell};
 
 use silka::core::access::AccessRole;
-use silka::core::input::{DragPhase, KeyCode, KeyEvent, NamedKey};
-use silka::core::signals::Runtime;
+use silka::core::app::component_with;
+use silka::core::signals::{Runtime, Signal};
 use silka::core::tree::ViewTag;
-use silka::core::view::{constrained, pad, tagged};
-use silka::paint::{Insets, Point};
+use silka::core::view::{align, pad, tagged, with_theme};
+use silka::paint::{Insets, Point, Rect};
 use silka::prelude::*;
-use silka::widgets::design_surface::{Insertion, SurfaceResize};
-use studio_model::catalog;
-use studio_model::document::{Node, Size};
-use studio_model::editor::Edit;
+use silka::widgets::design_surface::SurfaceMarks;
+use silka::widgets::ScrollHandle;
+use studio_model::document::NodeId;
+use studio_runtime::Session;
 
+use crate::area::{area, grip, zoom_area};
 use crate::kit::*;
-use crate::sketch::page_sketch;
-use crate::studio::{node_title, Carried, Studio};
+use crate::studio::{Carried, Studio};
 
-/// What the canvas remembers between frames, reached as `studio.canvas`. Nothing yet:
-/// signals and caches of this module go here, not in [`crate::studio`].
-pub struct CanvasState {}
+pub(crate) use look::theme_of;
+pub(crate) use place::columns_of;
+pub use place::DataItem;
+
+/// What the canvas remembers between frames, reached as `studio.canvas`.
+pub struct CanvasState {
+    /// The page as it is drawn, with the number of the project it is for.
+    session: RefCell<Option<(u64, Session)>>,
+    /// The text that is being typed on the page.
+    writing: Signal<Option<write::Writing>>,
+    /// The rubber band.
+    band: Signal<Option<Rect>>,
+    band_start: RefCell<Option<point::Band>>,
+    /// The size of the component that is being resized, in words.
+    note: Signal<Option<(NodeId, String)>>,
+    resizing: RefCell<Option<size::Resizing>>,
+    /// A window size of one's own.
+    frame: Signal<Option<size::Frame>>,
+    /// Light or dark, for a project that follows the computer.
+    appearance: Signal<Option<Appearance>>,
+    /// The tab or dialog that is opened on the canvas.
+    opened: RefCell<Option<NodeId>>,
+    /// Alt or Command is held while something is dragged here.
+    as_text: Cell<bool>,
+    across: ScrollHandle,
+    down: ScrollHandle,
+}
 
 impl CanvasState {
-    pub fn new(_rt: &Runtime) -> Self {
-        Self {}
+    pub fn new(rt: &Runtime) -> Self {
+        Self {
+            session: RefCell::default(),
+            writing: rt.signal(None),
+            band: rt.signal(None),
+            band_start: RefCell::default(),
+            note: rt.signal(None),
+            resizing: RefCell::default(),
+            frame: rt.signal(None),
+            appearance: rt.signal(None),
+            opened: RefCell::default(),
+            as_text: Cell::new(false),
+            across: ScrollHandle::new(),
+            down: ScrollHandle::new(),
+        }
     }
 }
 
@@ -34,6 +86,8 @@ impl CanvasState {
 const DESK: f32 = 28.0;
 /// Room beside the page that is always there, for the border.
 const AROUND: f32 = 2.0 * DESK + 4.0;
+/// How thick the edges of the window frame are that can be dragged.
+const GRIP: f32 = 10.0;
 
 /// Smaller than this nothing on the page can be read, and scrolling is better.
 const SMALLEST_FIT: f32 = 0.5;
@@ -45,297 +99,200 @@ pub(crate) fn fitting_zoom(room: f32, page: f32) -> f32 {
     ((zoom * 100.0).floor() / 100.0).clamp(SMALLEST_FIT, 1.0)
 }
 
-/// What to do with a page that has nothing on it.
-fn empty_page(t: &Theme, height: f32) -> View {
-    pad(
-        edges((height * 0.36).max(40.0), 24.0, 24.0, 24.0),
-        column([
-            text("This page is empty")
-                .size(20.0)
-                .font_semibold()
-                .text_color_raw(soft_ink(t))
-                .into(),
-            View::from(
-                text("Drag something here from the components at the left, or double-click it.")
-                    .size(15.0)
-                    .text_color_raw(soft_ink(t)),
-            ),
-        ])
-        .spacing(6.0)
-        .cross(CrossAlign::Center),
-    )
-    .into()
-}
-
-/// How the open page looks on the canvas. **This is the one function the
-/// runtime takes over**: every component needs the tag of its id, and a
-/// container lays its children out in its own direction. As long as that stays
-/// so, selecting, dragging, resizing and scrolling keep working.
-///
-/// It is called while the canvas is built, so what it reads is followed.
-pub fn page_view(_cx: &BuildCtx, studio: &Studio) -> Option<View> {
-    studio.read_page(|_, page| page_sketch(page))
-}
-
-impl Studio {
-    /// Where something dragged to `at` on the canvas would go.
-    fn aim(&self, what: &Carried, at: Point) -> Option<Insertion> {
-        let moving = match what {
-            Carried::Nodes(nodes) => nodes.first().map(ViewTag::from),
-            _ => None,
-        };
-        let place = self.surface.place(at, moving.as_ref(), |tag| {
-            self.peek_page(|_, page| {
-                let Some(parent) = page.root.find(tag.as_str()) else {
-                    return false;
-                };
-                match what {
-                    Carried::New(kind) => Self::takes(parent, kind),
-                    Carried::Nodes(nodes) => {
-                        let path = page.root.path_to(&parent.id);
-                        nodes.iter().all(|id| {
-                            let Some(node) = page.root.find(id) else {
-                                return false;
-                            };
-                            let own = parent.children.iter().any(|c| c.id == *id);
-                            !path.iter().any(|p| p.id == *id)
-                                && if own {
-                                    catalog::fits(&parent.kind, &node.kind).is_ok()
-                                } else {
-                                    Self::takes(parent, &node.kind)
-                                }
-                        })
-                    }
-                    Carried::Page(_) => false,
-                }
-            })
-            .unwrap_or(false)
-        })?;
-        Some(place)
-    }
-
-    fn resize(&self, r: &SurfaceResize) {
-        let Some(layout) = self
-            .peek_page(|_, page| page.root.find(r.tag.as_str()).map(|n| n.layout.clone()))
-            .flatten()
-        else {
-            return;
-        };
-        let (across, down) = r.handle.edges();
-        let mut new = layout;
-        let to = if r.phase == DragPhase::Cancel {
-            r.from
-        } else {
-            r.to
-        };
-        if across != 0 {
-            new.width = Size::Fixed(f64::from(to.size.width.max(16.0).round()));
-        }
-        if down != 0 {
-            new.height = Size::Fixed(f64::from(to.size.height.max(16.0).round()));
-        }
-        let page = self.page.peek();
-        drop(self.edit_typing(
-            "resize",
-            "Resize component",
-            vec![Edit::SetLayout {
-                page,
-                node: r.tag.as_str().to_string(),
-                layout: new,
-            }],
-        ));
-        if r.phase == DragPhase::End {
-            self.finish_typing();
-        }
-    }
-
-    fn canvas_key(&self, key: &KeyEvent) -> bool {
-        if !key.modifiers.is_empty() {
-            return self.run_key(key, true);
-        }
-        let KeyCode::Named(named) = &key.code else {
-            return self.run_key(key, true);
-        };
-        let main = self.selection.peek_with(|s| s.last().cloned());
-        let next = self.peek_page(|_, page| {
-            let Some(id) = main else {
-                return Some(page.root.id.clone());
-            };
-            let of = |n: &Node| Some(n.id.clone());
-            let beside = |by: isize| {
-                let (parent, at) = page.root.parent_of(&id)?;
-                parent.children.get(at.checked_add_signed(by)?).and_then(of)
-            };
-            match named {
-                NamedKey::ArrowDown | NamedKey::ArrowRight => {
-                    beside(1).or_else(|| page.root.find(&id)?.children.first().and_then(of))
-                }
-                NamedKey::ArrowUp | NamedKey::ArrowLeft => {
-                    beside(-1).or_else(|| of(page.root.parent_of(&id)?.0))
-                }
-                NamedKey::Enter => page.root.find(&id)?.children.first().and_then(of),
-                NamedKey::Escape => of(page.root.parent_of(&id)?.0),
-                _ => None,
-            }
-        });
-        match named {
-            NamedKey::ArrowDown
-            | NamedKey::ArrowRight
-            | NamedKey::ArrowUp
-            | NamedKey::ArrowLeft
-            | NamedKey::Enter
-            | NamedKey::Escape => {
-                match next.flatten() {
-                    Some(next) => self.select(vec![next]),
-                    None if named == &NamedKey::Escape => self.select(Vec::new()),
-                    None => {}
-                }
-                true
-            }
-            _ => self.run_key(key, true),
-        }
-    }
-}
-
 pub fn canvas(cx: &BuildCtx) -> View {
     let studio: Studio = cx.expect_env();
     let t = active_theme();
     let zoom = studio.zoom.get();
-    let device = studio.device.get();
-    let about = studio.read_page(|project, page| {
-        let size = device.size(project);
-        let caption = format!("{}  {} × {}", page.name, size.0, size.1);
-        (size, caption, page.root.children.is_empty())
-    });
-    let (Some(view), Some(((width, height), caption, is_empty))) = (page_view(cx, &studio), about)
-    else {
+    let (Some(session), Some((page, is_empty))) = (
+        studio.shown_session(),
+        studio.read_page(|_, page| (page.id.clone(), page.root.children.is_empty())),
+    ) else {
         return gap(0.0, 0.0);
     };
-    let view = if is_empty {
-        // Part of the content, so that it takes no clicks away.
-        let whole = BoxConstraints::new(width, width, height, f32::INFINITY);
-        stack([constrained(whole, view).into(), empty_page(&t, height)])
-            .alignment(silka::core::tree::Alignment::TOP_CENTER)
-            .into()
-    } else {
-        view
-    };
-    let selection = studio.selection.get();
-    let chosen = studio
-        .peek_page(|_, page| {
-            selection
-                .iter()
-                .filter_map(|id| {
-                    let node = page.root.find(id)?;
-                    let is_page = node.id == page.root.id;
-                    Some(
-                        selected(id)
-                            .name(if is_page {
-                                page.name.clone()
-                            } else {
-                                node_title(node)
-                            })
-                            .resizable(!is_page && selection.len() == 1),
-                    )
-                })
-                .collect::<Vec<_>>()
+    let (width, height) = studio.canvas_size();
+    let theme = studio.project_theme();
+    let shown = (studio.session.get(), page.clone());
+    let content = with_theme(theme, || {
+        component_with("page", shown, move |cx| {
+            let project = session.project();
+            match project.project.page(&page) {
+                Some(page) => studio_runtime::page_view(cx, &session, page),
+                None => gap(0.0, 0.0),
+            }
         })
-        .unwrap_or_default();
-    let target = studio.target.get();
+    });
 
     let s = || studio.clone();
-    let (pointer, key, resize, carry) = (s(), s(), s(), s());
-    let surface = design_surface(view)
+    let (marks, name, pointer, key, resize, fit, carry) = (s(), s(), s(), s(), s(), s(), s());
+    let surface = design_surface(content)
         .label(if is_empty { "Page, empty" } else { "Page" })
         .handle(&studio.surface)
         .zoom(zoom)
         .content_constraints(BoxConstraints::new(width, width, height, f32::INFINITY))
-        .selection(chosen)
-        .hovered(studio.hovered.get().map(ViewTag::from))
-        .highlighted(target.as_ref().map(|at| at.parent.clone()))
-        .insertion(target)
-        .on_pointer(move |p| {
-            use silka::core::input::Modifiers;
-            let id = p.innermost().map(|tag| tag.as_str().to_string());
-            match p.phase {
-                SurfacePhase::Down => match id {
-                    Some(id)
-                        if p.modifiers.contains(Modifiers::SHIFT)
-                            || p.modifiers.contains(Modifiers::COMMAND) =>
-                    {
-                        pointer.toggle_selected(&id);
-                    }
-                    // A press on one of several keeps them, so they can be
-                    // dragged together.
-                    Some(id)
-                        if pointer
-                            .selection
-                            .peek_with(|s| s.len() > 1 && s.contains(&id)) => {}
-                    id => pointer.select(id.into_iter().collect()),
-                },
-                SurfacePhase::Up => {
-                    if let Some(id) = id.filter(|_| p.modifiers.is_empty()) {
-                        if pointer.selection.peek_with(|s| s.len() > 1) {
-                            pointer.select(vec![id]);
-                        }
-                    }
-                }
-                SurfacePhase::DoubleClick => pointer.focus_on("first field"),
-                SurfacePhase::ContextMenu => {
-                    if let Some(id) = id {
-                        pointer.component_menu_at(&id, p.window);
-                    }
-                }
-                SurfacePhase::Move => {
-                    pointer.hovered.set_if_changed(id);
-                }
-                SurfacePhase::Leave => {
-                    pointer.hovered.set_if_changed(None);
-                }
-                SurfacePhase::Cancel => {}
-            }
-        })
+        .marks(move || marks.marks())
+        .describe(move |tag| name.title_of(tag))
+        .on_pointer(move |p| pointer.canvas_pointer(p))
         .on_key(move |k| key.canvas_key(k))
         .on_resize(move |r| resize.resize(r))
-        .drag_from(&studio.drag, move |p| {
-            carry.carry_node(p.innermost()?.as_str())
-        });
-
-    let drop = studio.clone();
-    let surface = drop_target::<Carried>(surface).on_drag(move |d| match d.phase {
-        DropPhase::Enter | DropPhase::Move => {
-            drop.target.set_if_changed(drop.aim(&d.payload, d.local));
-        }
-        DropPhase::Leave => drop.target.set(None),
-        DropPhase::Drop => {
-            drop.target.set(None);
-            if let Some(at) = drop.aim(&d.payload, d.local) {
-                drop.drop_at(&d.payload, at.parent.as_str().to_string(), at.index);
-            }
-            drop.focus_on("canvas");
-        }
+        .on_fit(move |tag, handle| fit.fit_to_content(tag.as_str(), handle))
+        .drag_from(&studio.drag, move |p| carry.carry_node(&carry.pointed(p)?));
+    let (drop, data) = (s(), s());
+    let surface = drop_target::<Carried>(surface).on_drag(move |d| {
+        drop.dragged(&*d.payload, d.phase, d.local);
     });
-    let paper = stack([tagged("canvas", surface)])
-        .background(t.color.background)
-        .border(1.0, line_color(&t))
-        .shadow(t.shadow.sm);
+    let surface = drop_target::<DataItem>(surface).on_drag(move |d| {
+        use silka::core::input::Modifiers;
+        data.canvas
+            .as_text
+            .set(d.modifiers.contains(Modifiers::ALT));
+        data.dragged(&*d.payload, d.phase, d.local);
+    });
+
+    let (opener, writer) = (s(), s());
+    let paper = stack([
+        tagged("canvas", surface),
+        component("open", move |_| {
+            opener.show_selected();
+            gap(0.0, 0.0)
+        }),
+        component("write", move |_| writer.writer()),
+    ])
+    .alignment(silka::core::tree::Alignment::TOP_START)
+    .background(theme.color.background)
+    .border(1.0, line_color(&t))
+    .shadow(t.shadow.sm);
+    let paper = wide(width * zoom + 2.0, pad(Insets::all(1.0), paper));
+
+    let framed = |across: bool, down: bool, label: &str| {
+        let studio = studio.clone();
+        grip(label, across, down, move |by| {
+            studio.resize_frame(Point::new(
+                if across { by.x } else { 0.0 },
+                if down { by.y } else { 0.0 },
+            ));
+        })
+    };
     let desk = pad(
-        edges(DESK - 16.0, DESK, DESK, DESK),
+        edges(DESK - 16.0, DESK - GRIP, DESK - GRIP, DESK),
         column([
-            View::from(small(caption).role(AccessRole::Label)),
-            wide(width * zoom + 2.0, pad(Insets::all(1.0), paper)),
+            component("caption", {
+                let studio = s();
+                move |_| studio.caption()
+            }),
+            row([paper, wide(GRIP, framed(true, false, "Window width"))])
+                .cross(CrossAlign::Stretch)
+                .into(),
+            row([
+                sized(
+                    width * zoom + 2.0,
+                    GRIP,
+                    framed(false, true, "Window height"),
+                ),
+                sized(GRIP, GRIP, framed(true, true, "Window size")),
+            ])
+            .into(),
         ])
-        .spacing(5.0)
         .cross(CrossAlign::Start),
     );
-    let desk = silka::core::view::align(desk).top_center().shrink_wrap();
-    let desk = stack([View::from(
-        scroll_view(scroll_view(desk).horizontal().focusable(false)).focusable(false),
-    )])
-    .expand()
-    .clip()
-    .background(desk_color(&t));
+    let zooming = s();
+    let desk = zoom_area(
+        align(desk).top_center().shrink_wrap(),
+        move |factor, window| zooming.zoom_at(factor, window),
+    );
+    let desk = scroll_view(
+        scroll_view(desk)
+            .horizontal()
+            .handle(&studio.canvas.across)
+            .fill_viewport()
+            .focusable(false),
+    )
+    .handle(&studio.canvas.down)
+    .fill_viewport()
+    .focusable(false);
+    let deselect = s();
+    let desk = area("", stack([View::from(desk)]).expand().clip())
+        .role(AccessRole::Container)
+        .focusable(false)
+        .colors(desk_color(&t), desk_color(&t), desk_color(&t))
+        .radius(0.0)
+        .on_down()
+        .on_press(move |_| {
+            deselect.stop_writing();
+            deselect.select(Vec::new());
+            deselect.focus_on("canvas");
+        });
     tagged("desk", desk)
+}
+
+impl Studio {
+    /// What is drawn above the page.
+    fn marks(&self) -> SurfaceMarks {
+        let selection = self.selection.get();
+        let target = self.target.get();
+        let note = self.canvas.note.get();
+        // The handles would stick out behind the field.
+        let typing = self.canvas.writing.with(Option::is_some);
+        let theme = self.project_theme();
+        let chosen = self
+            .read_page(|_, page| {
+                let one = selection.len() == 1;
+                let marked = |id: &NodeId| {
+                    let node = page.root.find(id)?;
+                    let is_page = node.id == page.root.id;
+                    let mut mark = selected(id)
+                        .name(if is_page {
+                            page.name.clone()
+                        } else {
+                            crate::studio::node_title(node)
+                        })
+                        .resizable(one && !is_page && !typing && size::is_resizable(&node.kind));
+                    if one && look::holds_children(node) {
+                        mark = mark.spacing(look::padding(&theme, node));
+                    }
+                    if let Some((_, words)) = note.as_ref().filter(|(of, _)| of == id) {
+                        mark = mark.note(words);
+                    }
+                    Some(mark)
+                };
+                selection.iter().filter_map(marked).collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let dialog = self.open_dialog();
+        let hidden = self
+            .read_page(|_, page| {
+                // Behind a dialog everything is pale already.
+                let front = dialog.and_then(|id| page.root.find(&id));
+                look::only_sometimes(front.unwrap_or(&page.root))
+            })
+            .unwrap_or_default();
+        let wash = theme.color.background;
+        SurfaceMarks::new()
+            .faded(hidden, wash.with_alpha(0.6))
+            .selection(chosen)
+            .hovered(self.hovered.get().map(ViewTag::from))
+            .highlighted(target.as_ref().map(|at| at.parent.clone()))
+            .insertion(target)
+            .band(self.canvas.band.get())
+    }
+
+    /// The zoom goes up or down while what is at `window` stays there.
+    fn zoom_at(&self, factor: f32, window: Point) {
+        use crate::studio::{MAX_ZOOM, MIN_ZOOM};
+        let old = self.zoom.peek();
+        let new = (old * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        if new == old {
+            return;
+        }
+        let at = self.surface.to_surface(window);
+        let (across, down) = (&self.canvas.across, &self.canvas.down);
+        let width = self.canvas_size().0;
+        // The page is in the middle as long as there is room beside it.
+        let left = |zoom: f32| ((across.extent() - width * zoom - 2.0) * 0.5).max(DESK);
+        let grows = new / old - 1.0;
+        across.jump_to(across.offset() + at.x * grows + left(new) - left(old));
+        down.jump_to(down.offset() + at.y * grows);
+        self.set_zoom(new);
+    }
 }
 
 #[cfg(test)]

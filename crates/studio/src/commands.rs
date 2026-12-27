@@ -11,7 +11,7 @@ use studio_model::editor::Edit;
 use crate::dialogs::Dialog;
 use crate::files::Next;
 use crate::studio::{BottomTab, LeftTab, RightTab, Studio, MAX_ZOOM, MIN_ZOOM};
-use crate::{actions, build_dialog, data, git, preview};
+use crate::{actions, assistant, build_dialog, data, git, preview};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -19,16 +19,18 @@ pub enum Section {
     Edit,
     Arrange,
     Page,
+    Data,
     Run,
     View,
 }
 
 impl Section {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::File,
         Self::Edit,
         Self::Arrange,
         Self::Page,
+        Self::Data,
         Self::Run,
         Self::View,
     ];
@@ -39,6 +41,7 @@ impl Section {
             Self::Edit => "Edit",
             Self::Arrange => "Arrange",
             Self::Page => "Page",
+            Self::Data => "Data",
             Self::Run => "Run",
             Self::View => "View",
         }
@@ -257,6 +260,14 @@ static COMMANDS: &[Command] = &[
         |s| {
             s.dialog.set(Some(Dialog::Project));
         },
+    ),
+    command(
+        S::File,
+        "file.languages",
+        "Languages and translations…",
+        None,
+        is_open,
+        Studio::ask_languages,
     ),
     command(
         S::File,
@@ -620,6 +631,7 @@ pub fn all() -> impl Iterator<Item = &'static Command> {
         git::COMMANDS,
         actions::COMMANDS,
         data::COMMANDS,
+        assistant::COMMANDS,
     ]
     .into_iter()
     .flatten()
@@ -750,6 +762,7 @@ impl Studio {
 
     /// Shows a tab at the right with the keyboard in it.
     pub fn open_right(&self, tab: RightTab) {
+        self.assistant.open.set_if_changed(None);
         self.right_tab.set_if_changed(tab);
         if !self.settings.peek_with(|s| s.right) {
             self.change_settings(|s| s.right = true);
@@ -822,9 +835,15 @@ pub fn menubar() -> platform::menu::MenuBar {
     };
     let titled = |section: Section| fill(platform::menu::menu(section.title()), section);
     bar = bar.menu_at(at, titled(Section::File));
-    for (i, section) in [Section::Arrange, Section::Page, Section::Run, Section::View]
-        .into_iter()
-        .enumerate()
+    for (i, section) in [
+        Section::Arrange,
+        Section::Page,
+        Section::Data,
+        Section::Run,
+        Section::View,
+    ]
+    .into_iter()
+    .enumerate()
     {
         bar = bar.menu_at(at + 2 + i, titled(section));
     }

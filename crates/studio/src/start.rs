@@ -7,6 +7,7 @@ use silka::widgets::menu::item;
 use studio_model::templates::{Template, TEMPLATES};
 
 use crate::area::area;
+use crate::assistant::main_push;
 use crate::files::{short_path, Next};
 use crate::icons::{tool_icon, Tool};
 use crate::kit::*;
@@ -61,8 +62,14 @@ pub fn start(cx: &BuildCtx) -> View {
         }
     });
     let main = column([
+        constrained(
+            BoxConstraints::new(0.0, 880.0, 0.0, f32::INFINITY),
+            component("describe", describe),
+        )
+        .into(),
+        gap(0.0, 22.0),
         View::from(
-            text("New project")
+            text("Or begin with a template")
                 .size(22.0)
                 .font_semibold()
                 .text_color(ColorToken::Label),
@@ -91,6 +98,82 @@ pub fn start(cx: &BuildCtx) -> View {
         )
         .into(),
     ])
+    .cross(CrossAlign::Stretch)
+    .into()
+}
+
+/// What the user can press to see how a description can look.
+const EXAMPLES: [(&str, &str); 4] = [
+    (
+        "Suppliers",
+        "I want to keep a list of my suppliers with their phone number, city and notes. I want to \
+         search it and add new ones with a form.",
+    ),
+    (
+        "Invoices",
+        "An application for invoices: customers, invoices with a number, a date, an amount, the \
+         tax and a total that is worked out, and whether they are paid. The start page shows how \
+         much is still open.",
+    ),
+    (
+        "Stock",
+        "Keep track of the products in our store room: how many there are, what one costs and what \
+         they are worth together. Show which ones are running low.",
+    ),
+    (
+        "Feedback",
+        "Visitors fill in a form with their name, how they liked it from 1 to 5, and a comment. I \
+         see all answers and the average on a second page.",
+    ),
+];
+
+/// The way to begin without a template.
+fn describe(cx: &BuildCtx) -> View {
+    let studio: Studio = cx.expect_env();
+    let words = studio.assistant.description.get();
+    let (typing, send, press) = (studio.clone(), studio.clone(), studio.clone());
+    let examples = EXAMPLES.map(|(title, text)| {
+        let fill = studio.clone();
+        push(title, true)
+            .on_press(move |_| fill.assistant.description.set(text.into()))
+            .into()
+    });
+    let mut last: Vec<View> = vec![small("For example").into()];
+    last.extend(examples);
+    last.push(expanded(gap(0.0, 0.0)).into());
+    last.push(
+        main_push("Create it", !words.trim().is_empty())
+            .on_press(move |_| press.describe(&press.assistant.description.peek()))
+            .into(),
+    );
+    column([
+        View::from(
+            text("Describe your application")
+                .size(22.0)
+                .font_semibold()
+                .text_color(ColorToken::Label),
+        ),
+        faint("The assistant builds a first version that you can change in every detail.")
+            .size(13.0)
+            .into(),
+        gap(0.0, 6.0),
+        text_area(words)
+            .key("description")
+            .label("Describe your application")
+            .placeholder(
+                "What is it for, what do you want to write down, and what do you want to see?",
+            )
+            .placeholder_color_raw(pale_ink(&active_theme()))
+            .rows(3)
+            .padding(silka::paint::Insets::symmetric(10.0, 7.0))
+            .corners(active_theme().corners(6.0))
+            .on_change(move |text| typing.assistant.description.set(text.to_string()))
+            .on_submit(move |text| send.describe(text))
+            .into(),
+        gap(0.0, 2.0),
+        row(last).spacing(6.0).cross(CrossAlign::Center).into(),
+    ])
+    .spacing(4.0)
     .cross(CrossAlign::Stretch)
     .into()
 }

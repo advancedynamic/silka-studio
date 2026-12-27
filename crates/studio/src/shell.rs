@@ -1,8 +1,10 @@
 //! The window: the toolbar, the three areas around the page, and the status
 //! bar.
 
+use silka::core::access::AccessRole;
 use silka::core::view::{pad, tagged};
 use silka::core::MainAlign;
+use silka::paint::Insets;
 use silka::platform::{ThemeControl, WindowButtonsInset};
 use silka::prelude::*;
 use silka::widgets::command_palette::{command, PaletteStyle};
@@ -12,7 +14,7 @@ use silka::widgets::{command_palette, toasts};
 use studio_model::check::Severity;
 
 use crate::area::{area, filled, splitter};
-use crate::canvas::canvas;
+use crate::assistant::{help_with_problems, page_or_proposal, panel};
 use crate::commands;
 use crate::data::data;
 use crate::dialogs;
@@ -139,7 +141,10 @@ fn workspace(cx: &BuildCtx) -> View {
             ),
         ));
     }
-    let mut centre = vec![View::from(expanded(component("canvas", canvas)))];
+    let mut centre = vec![View::from(expanded(component(
+        "page or proposal",
+        page_or_proposal,
+    )))];
     if sizes.bottom {
         centre.push(edge(
             &t,
@@ -164,10 +169,7 @@ fn workspace(cx: &BuildCtx) -> View {
                 drag_size(&studio, |s, by| s.right_width -= by),
             ),
         ));
-        middle.push(wide(
-            sizes.right_width,
-            panel(component("right", inspector)),
-        ));
+        middle.push(wide(sizes.right_width, panel(component("right", right))));
     }
     let rule = || View::from(divider().color_raw(line_color(&t)));
     stretched([
@@ -215,6 +217,54 @@ fn left(cx: &BuildCtx) -> View {
     ])
 }
 
+/// The inspector or the assistant.
+fn right(cx: &BuildCtx) -> View {
+    let studio: Studio = cx.expect_env();
+    let t = active_theme();
+    let assistant = studio.sees_assistant();
+    let tab = |title: &str, is: bool| {
+        let ink = if is { t.color.label } else { soft_ink(&t) };
+        let under = if is { t.color.accent } else { invisible() };
+        let words = body(title).size(12.0).text_color_raw(ink);
+        let turn = studio.clone();
+        let inside = stretched([
+            high(26.0, center(pad(Insets::symmetric(8.0, 0.0), words))),
+            stack([gap(0.0, 2.0)]).background(under).into(),
+        ]);
+        let to_assistant = title == "Assistant";
+        area(title, inside)
+            .role(AccessRole::Tab)
+            .selected(is)
+            .radius(0.0)
+            .on_press(move |_| {
+                if to_assistant {
+                    turn.open_assistant();
+                } else {
+                    turn.assistant.open.set_if_changed(None);
+                }
+            })
+    };
+    let tabs = row([
+        View::from(tab("Selection", !assistant)),
+        tab("Assistant", assistant).into(),
+    ])
+    .main(MainAlign::Start)
+    .padding(edges(2.0, 4.0, 0.0, 4.0));
+    stretched([
+        stack([filled(tabs)])
+            .label("Right side of the window")
+            .role(AccessRole::TabList)
+            .into(),
+        divider().color_raw(line_color(&t)).into(),
+        expanded(if assistant {
+            component("assistant", panel)
+        } else {
+            component("inspector", inspector)
+        })
+        .into(),
+    ])
+}
+
 /// The area below the page.
 fn bottom(cx: &BuildCtx) -> View {
     let studio: Studio = cx.expect_env();
@@ -223,6 +273,7 @@ fn bottom(cx: &BuildCtx) -> View {
     let (turn, close) = (studio.clone(), studio.clone());
     let content = match tab {
         BottomTab::Problems => component("problems", problems),
+        BottomTab::Preview => component("run log", crate::preview::run_log),
         BottomTab::Data => component("data", data),
         BottomTab::History => component("history", history),
     };
@@ -235,6 +286,7 @@ fn bottom(cx: &BuildCtx) -> View {
         "Lower side",
         &[
             (BottomTab::Problems, named.as_str()),
+            (BottomTab::Preview, "Preview"),
             (BottomTab::Data, "Data"),
             (BottomTab::History, "History"),
         ],
@@ -247,8 +299,10 @@ fn bottom(cx: &BuildCtx) -> View {
         pad(
             edges(5.0, 6.0, 5.0, EDGE),
             row([
-                wide(290.0, tabs),
+                wide(370.0, tabs),
                 expanded(gap(0.0, 0.0)).into(),
+                help_with_problems(&studio).unwrap_or_else(|| gap(0.0, 0.0)),
+                gap(6.0, 0.0),
                 icon_tool(small_icon(IconName::Close), "Close the lower side", true)
                     .on_press(move |_| close.change_settings(|s| s.bottom = false))
                     .into(),

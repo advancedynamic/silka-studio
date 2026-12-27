@@ -11,16 +11,20 @@ use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 
 use crate::document::{validate, validate_page, Page, Project, FORMAT};
+use crate::language::{is_language_code, Language};
 use crate::paths::{is_page_id, path_defect};
 
 /// The file with everything except the pages.
 pub const PROJECT_FILE: &str = "project.json";
 const PAGES: &str = "pages";
+const LANGUAGES: &str = "languages";
 const ASSETS: &str = "assets";
 /// What a save is about to do, there only while it does it. See [`save`].
 const JOURNAL: &str = ".saving.json";
 /// The largest document file that is read.
 const MAX_DOCUMENT: u64 = 64 << 20;
+/// All document files of a project together.
+const MAX_PROJECT: u64 = 256 << 20;
 /// The largest picture or other file that can be added to a project.
 pub const MAX_ASSET: u64 = 64 << 20;
 
@@ -96,22 +100,84 @@ fn damaged(file: impl Into<String>, reason: impl ToString) -> StoreError {
     }
 }
 
+/// Refuses a file or folder of the project that is a link. A project can come
+/// from somebody else, and with `pages` as a link, saving would write into any
+/// folder of the user, and a version would have files from there.
+pub fn no_link(folder: &Path, name: &str) -> Result<(), StoreError> {
+    let mut path = folder.to_path_buf();
+    for part in name.split('/') {
+        path.push(part);
+        if fs::symlink_metadata(&path).is_ok_and(|info| info.is_symlink()) {
+            return Err(bad_path(name, "it is a link to another place"));
+        }
+    }
+    Ok(())
+}
+
+/// Makes a folder that only this user can look into, also when it is there
+/// already.
+pub fn private_folder(folder: &Path) -> io::Result<()> {
+    let mut maker = fs::DirBuilder::new();
+    maker.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut maker, 0o700);
+    maker.create(folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(folder)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            let closed = fs::set_permissions(folder, fs::Permissions::from_mode(0o700));
+            // It belongs to somebody else, who could read and change what is
+            // in it. Other errors come from disks that know no permissions.
+            if let Err(error) = closed {
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads one document file; `None` when it is not there.
+fn read_document(folder: &Path, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    no_link(folder, name)?;
+    let path = folder.join(name);
+    match read_limited(&path, MAX_DOCUMENT) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(StoreError::Io { path, error }),
+    }
+}
+
 /// Opens the project in a folder.
 pub fn load(folder: &Path) -> Result<Project, StoreError> {
+    load_limited(folder, MAX_PROJECT)
+}
+
+fn load_limited(folder: &Path, limit: u64) -> Result<Project, StoreError> {
     let unfinished = unfinished_save(folder);
     if !unfinished.contains_key(PROJECT_FILE) && !folder.join(PROJECT_FILE).is_file() {
         return Err(StoreError::NotAProject(folder.to_path_buf()));
     }
+    let read = std::cell::Cell::new(0);
     load_with(&|name| {
         if let Some(content) = unfinished.get(name) {
             return Ok(content.clone());
         }
-        let path = folder.join(name);
-        match read_limited(&path, MAX_DOCUMENT) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(StoreError::Io { path, error }),
+        let bytes = read_document(folder, name)?;
+        read.set(read.get() + bytes.as_ref().map_or(0, |bytes| bytes.len() as u64));
+        if read.get() > limit {
+            return Err(damaged(
+                name,
+                format!(
+                    "the files of the project are together larger than {} MB",
+                    limit >> 20
+                ),
+            ));
         }
+        Ok(bytes)
     })
 }
 
@@ -162,12 +228,35 @@ fn load_with(read: &ReadFile<'_>) -> Result<Project, StoreError> {
         validate_page(&page).map_err(|error| damaged(page_file(id), error))?;
         pages.push(page);
     }
+    let mut languages = Vec::new();
+    for code in language_codes(&raw.project) {
+        if !is_language_code(&code) {
+            return Err(damaged(
+                PROJECT_FILE,
+                format!("“{code}” is not the code of a language"),
+            ));
+        }
+        let file = language_file(&code);
+        let language: Language =
+            serde_json::from_value(json(&file)?).map_err(|error| damaged(&file, error))?;
+        if language.code != code {
+            return Err(damaged(
+                file,
+                "the code inside does not match the file name",
+            ));
+        }
+        languages.push(language);
+    }
+    if !languages.is_empty() {
+        raw.project["languages"]["others"] = Json::Array(Vec::new());
+    }
     if let Some(fields) = raw.project.as_object_mut() {
         fields.insert("pages".into(), Json::Array(Vec::new()));
     }
     let mut project: Project =
         serde_json::from_value(raw.project).map_err(|error| damaged(PROJECT_FILE, error))?;
     project.pages = pages;
+    project.languages.others = languages;
     validate(&project).map_err(|error| damaged(PROJECT_FILE, error))?;
     Ok(project)
 }
@@ -195,6 +284,20 @@ fn page_ids(project: &Json) -> Option<Vec<String>> {
 
 fn page_file(id: &str) -> String {
     format!("{PAGES}/{id}.json")
+}
+
+/// The codes of the languages with a file, from the raw project file.
+fn language_codes(project: &Json) -> Vec<String> {
+    let others = project["languages"]["others"].as_array();
+    others
+        .into_iter()
+        .flatten()
+        .filter_map(|code| code.as_str().map(str::to_string))
+        .collect()
+}
+
+pub fn language_file(code: &str) -> String {
+    format!("{LANGUAGES}/{code}.json")
 }
 
 /// The files of a project before they are turned into types.
@@ -243,6 +346,13 @@ pub fn to_files(project: &Project) -> Result<BTreeMap<String, Vec<u8>>, StoreErr
     };
     head.format = FORMAT;
     let mut json = serde_json::to_value(&head).map_err(|error| damaged(PROJECT_FILE, error))?;
+    for language in &project.languages.others {
+        files.insert(language_file(&language.code), pretty(language)?);
+    }
+    if !project.languages.others.is_empty() {
+        let codes = project.languages.others.iter();
+        json["languages"]["others"] = codes.map(|language| language.code.clone()).collect();
+    }
     json["pages"] = project.pages.iter().map(|page| page.id.clone()).collect();
     files.insert(PROJECT_FILE.into(), pretty(&json)?);
     Ok(files)
@@ -261,6 +371,7 @@ pub(crate) fn clone_head(project: &Project) -> Project {
         start_page: project.start_page.clone(),
         navigation: project.navigation,
         currency: project.currency.clone(),
+        languages: project.languages.clone(),
         variables: project.variables.clone(),
         sources: project.sources.clone(),
         sign_in: project.sign_in.clone(),
@@ -313,13 +424,12 @@ fn unfinished_save(folder: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
         return files;
     };
     for change in journal.changes {
-        if !is_document_file(&change.file) {
+        // A save names every file once.
+        if !is_document_file(&change.file) || files.contains_key(&change.file) {
             return BTreeMap::new();
         }
-        let now = match read_limited(&folder.join(&change.file), MAX_DOCUMENT) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return BTreeMap::new(),
+        let Ok(now) = read_document(folder, &change.file) else {
+            return BTreeMap::new();
         };
         let after = change.after.map(String::into_bytes);
         let untouched = now.as_deref().map(hash) == change.before;
@@ -344,8 +454,57 @@ fn page_id_of(file: &str) -> Option<&str> {
     is_page_id(id).then_some(id)
 }
 
-fn is_document_file(file: &str) -> bool {
-    file == PROJECT_FILE || page_id_of(file).is_some()
+/// The files of a project folder without its pictures, as [`is_document_file`]
+/// knows them, whether `project.json` lists them or not. Links are left out.
+pub fn document_files(folder: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    if fs::symlink_metadata(folder.join(PROJECT_FILE)).is_ok_and(|info| info.is_file()) {
+        found.push(PROJECT_FILE.to_string());
+    }
+    for inside in [PAGES, LANGUAGES] {
+        if no_link(folder, inside).is_err() {
+            continue;
+        }
+        for entry in fs::read_dir(folder.join(inside))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = format!("{inside}/{}", entry.file_name().to_string_lossy());
+            if is_document_file(&name) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
+/// The content of [`document_files`], to see whether another program changed
+/// something. What is too large to be opened is left out.
+pub fn read_documents(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut names = document_files(folder);
+    names.sort();
+    let (mut files, mut room) = (BTreeMap::new(), MAX_PROJECT);
+    for name in names {
+        let limit = room.min(MAX_DOCUMENT);
+        if let Ok(bytes) = read_limited(&folder.join(&name), limit) {
+            room -= bytes.len() as u64;
+            files.insert(name, bytes);
+        }
+    }
+    files
+}
+
+/// The language in `languages/<code>.json`.
+pub fn language_code_of(file: &str) -> Option<&str> {
+    let code = file.strip_prefix("languages/")?.strip_suffix(".json")?;
+    is_language_code(code).then_some(code)
+}
+
+/// Whether a path in the project folder, with `/` between its parts, is one of
+/// the files a project is made of, without its pictures.
+pub fn is_document_file(file: &str) -> bool {
+    file == PROJECT_FILE || page_id_of(file).is_some() || language_code_of(file).is_some()
 }
 
 /// Saves a project into a folder, which is created when needed.
@@ -363,16 +522,21 @@ pub fn save(project: &Project, folder: &Path) -> Result<(), StoreError> {
     validate(project).map_err(|error| damaged(PROJECT_FILE, error))?;
     let files = to_files(project)?;
     let journal = folder.join(JOURNAL);
+    for inside in [PAGES, LANGUAGES] {
+        no_link(folder, inside)?;
+    }
     let unfinished = unfinished_save(folder);
-    let listed = fs::read(folder.join(PROJECT_FILE))
-        .ok()
+    let old = read_document(folder, PROJECT_FILE)?
         .and_then(|bytes| serde_json::from_slice::<Json>(&bytes).ok())
-        .and_then(|json| page_ids(&json))
         .unwrap_or_default();
+    let listed = page_ids(&old).unwrap_or_default();
+    let spoken = language_codes(&old);
+    let spoken = spoken.iter().filter(|code| is_language_code(code));
     let removed = listed
         .iter()
         .filter(|id| is_page_id(id))
         .map(|id| page_file(id))
+        .chain(spoken.map(|code| language_file(code)))
         .chain(unfinished.into_keys())
         .filter(|name| !files.contains_key(name))
         .collect::<std::collections::BTreeSet<_>>();
@@ -385,12 +549,7 @@ pub fn save(project: &Project, folder: &Path) -> Result<(), StoreError> {
         .chain(head)
         .map(|(name, bytes)| (name.clone(), Some(bytes)));
     for (file, bytes) in wanted.chain(removed.into_iter().map(|name| (name, None))) {
-        let path = folder.join(&file);
-        let old = match fs::read(&path) {
-            Ok(old) => Some(old),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(StoreError::Io { path, error }),
-        };
+        let old = read_document(folder, &file)?;
         if old.as_ref() != bytes {
             let after = bytes
                 .map(|bytes| String::from_utf8(bytes.clone()))
@@ -406,6 +565,10 @@ pub fn save(project: &Project, folder: &Path) -> Result<(), StoreError> {
 
     let folder_of_pages = folder.join(PAGES);
     fs::create_dir_all(&folder_of_pages).map_err(io_error(&folder_of_pages))?;
+    if !project.languages.others.is_empty() {
+        let folder = folder.join(LANGUAGES);
+        fs::create_dir_all(&folder).map_err(io_error(&folder))?;
+    }
     let has_journal = changes.len() > 1 || journal.exists();
     let plan = Journal { changes };
     if has_journal {
@@ -440,10 +603,13 @@ fn remove_file(path: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// Makes the names of unfinished files different.
+static COUNT: AtomicU64 = AtomicU64::new(0);
+
 /// Writes a file so that it is either the old or the new one, never a half.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    if fs::read(path).is_ok_and(|old| old == bytes) {
+    let same_size = fs::metadata(path).is_ok_and(|i| i.is_file() && i.len() == bytes.len() as u64);
+    if same_size && fs::read(path).is_ok_and(|old| old == bytes) {
         return Ok(());
     }
     let name = path
@@ -457,7 +623,16 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         COUNT.fetch_add(1, Ordering::Relaxed)
     ));
     let write = || -> io::Result<()> {
-        let mut file = fs::File::create(&next)?;
+        // Only a new file: one that is there may be a link somebody has put in
+        // the way, and what is written would go where it leads.
+        let create = || fs::File::options().write(true).create_new(true).open(&next);
+        let mut file = match create() {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                fs::remove_file(&next)?;
+                create()?
+            }
+            other => other?,
+        };
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -482,6 +657,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
 }
 
 pub(crate) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    // Opening a pipe would wait for ever.
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "it is not a file",
+        ));
+    }
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take(limit + 1)
@@ -567,6 +749,7 @@ pub fn import_asset(folder: &Path, file: &Path) -> Result<String, StoreError> {
         ending if ending.is_empty() => ending,
         ending => format!(".{ending}"),
     };
+    no_link(folder, ASSETS)?;
     let assets = folder.join(ASSETS);
     fs::create_dir_all(&assets).map_err(io_error(&assets))?;
     for number in 1_u32.. {
@@ -878,6 +1061,30 @@ mod tests {
     }
 
     #[test]
+    fn languages_are_files_of_their_own() {
+        let folder = TempFolder::new("languages");
+        let mut project = Project::new("Shop");
+        let mut language = Language::new("id");
+        language.texts.insert("Home".into(), "Beranda".into());
+        project.languages.others = vec![language, Language::new("de")];
+        save(&project, folder.path()).unwrap();
+        assert_eq!(load(folder.path()).unwrap(), project);
+        let read = |file: &str| fs::read_to_string(folder.path().join(file)).unwrap();
+        assert!(read("languages/id.json").contains("Beranda"));
+        assert!(!read(PROJECT_FILE).contains("Beranda"));
+        assert_eq!(document_files(folder.path()).len(), 4);
+
+        project.languages.others.pop();
+        save(&project, folder.path()).unwrap();
+        assert!(!folder.path().join("languages/de.json").exists());
+        assert_eq!(load(folder.path()).unwrap(), project);
+
+        let wrong = read(PROJECT_FILE).replace("\"id\"", "\"../id\"");
+        fs::write(folder.path().join(PROJECT_FILE), wrong).unwrap();
+        assert!(load(folder.path()).is_err());
+    }
+
+    #[test]
     fn a_failed_save_leaves_the_old_project() {
         let folder = TempFolder::new("failed");
         let project = Project::new("Shop");
@@ -997,5 +1204,164 @@ mod tests {
             fs::write(&odd, "three").unwrap();
             assert_eq!(import_asset(&project, &odd).unwrap(), "assets/file.png");
         }
+    }
+
+    /// A folder from somebody else, where `pages` or `languages` lead to a
+    /// folder of the user and a cut-off save says what to write there.
+    #[cfg(unix)]
+    fn folder_with_a_trap(name: &str, inside: &str, file: &str) -> (TempFolder, PathBuf) {
+        let outer = TempFolder::new(name);
+        let (folder, own) = (outer.path().join("project"), outer.path().join("own"));
+        fs::create_dir_all(&own).unwrap();
+        let mut project = Project::new("Trap");
+        project.pages.push(Page::new("settings", "Settings"));
+        project.languages.others = vec![Language::new("id")];
+        save(&project, &folder).unwrap();
+        let changes: Vec<_> = document_files(&folder)
+            .iter()
+            .filter(|name| name.starts_with(inside))
+            .map(|name| {
+                let text = fs::read_to_string(folder.join(name)).unwrap();
+                serde_json::json!({"file": name, "before": null, "after": text})
+            })
+            .collect();
+        assert!(changes.iter().any(|change| change["file"] == file));
+        fs::remove_dir_all(folder.join(inside)).unwrap();
+        std::os::unix::fs::symlink("../own", folder.join(inside)).unwrap();
+        let journal = serde_json::json!({ "changes": changes });
+        fs::write(folder.join(JOURNAL), journal.to_string()).unwrap();
+        (outer, folder)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_or_read_through_a_link_in_the_project() {
+        for (inside, file) in [
+            ("pages", "pages/settings.json"),
+            ("languages", "languages/id.json"),
+        ] {
+            let (outer, folder) = folder_with_a_trap("trap", inside, file);
+            let own = outer.path().join("own");
+            // What the Studio does when it opens a folder with a cut-off save.
+            let opened = load(&folder);
+            if let Ok(project) = &opened {
+                let _ = save(project, &folder);
+            }
+            let there: Vec<_> = fs::read_dir(&own).unwrap().collect();
+            assert!(there.is_empty(), "{inside}: {there:?}");
+            let error = opened.unwrap_err().to_string();
+            assert!(error.contains("link"), "{error}");
+            let mut project = Project::new("Trap");
+            project.languages.others = vec![Language::new("de")];
+            assert!(save(&project, &folder).is_err());
+            assert_eq!(fs::read_dir(&own).unwrap().count(), 0);
+
+            // Files of the user behind the link are not files of the project:
+            // they would go into its versions, and from there to others.
+            fs::write(own.join("config.json"), "a token").unwrap();
+            fs::write(own.join("fr.json"), "a token").unwrap();
+            let found = document_files(&folder);
+            assert!(
+                !found.iter().any(|file| file.starts_with(inside)),
+                "{found:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_that_is_a_link_is_refused() {
+        let outer = TempFolder::new("linked-page");
+        let folder = outer.path().join("project");
+        save(&Project::new("Shop"), &folder).unwrap();
+        for file in ["pages/home.json", PROJECT_FILE] {
+            let (place, away) = (folder.join(file), outer.path().join("away.json"));
+            fs::rename(&place, &away).unwrap();
+            std::os::unix::fs::symlink(&away, &place).unwrap();
+            let error = load(&folder).unwrap_err().to_string();
+            assert!(error.contains("link"), "{error}");
+            assert!(!document_files(&folder).contains(&file.to_string()));
+            fs::remove_file(&place).unwrap();
+            fs::rename(&away, &place).unwrap();
+        }
+        load(&folder).unwrap();
+    }
+
+    /// The names of the files a save writes first can be guessed.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_place_of_an_unfinished_file_is_not_followed() {
+        let outer = TempFolder::new("planted");
+        let (folder, target) = (outer.path().join("project"), outer.path().join("target"));
+        save(&Project::new("Shop"), &folder).unwrap();
+        fs::write(&target, "mine").unwrap();
+        let place = folder.join("pages/home.json");
+        // Other tests count along, so more than the next few are planted.
+        let next = COUNT.load(Ordering::Relaxed);
+        for number in next..next + 2000 {
+            let name = format!(".home.json.{}-{number}.tmp", std::process::id());
+            std::os::unix::fs::symlink(&target, folder.join("pages").join(name)).unwrap();
+        }
+        write_atomic(&place, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(&place).unwrap(), "new");
+        assert!(!fs::symlink_metadata(&place).unwrap().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_picture_is_not_imported_through_a_link() {
+        let outer = TempFolder::new("linked-assets");
+        let (folder, own) = (outer.path().join("project"), outer.path().join("own"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&own).unwrap();
+        std::os::unix::fs::symlink(&own, folder.join(ASSETS)).unwrap();
+        let picture = outer.path().join("a.png");
+        fs::write(&picture, "picture").unwrap();
+        assert!(import_asset(&folder, &picture).is_err());
+        assert_eq!(fs::read_dir(&own).unwrap().count(), 0);
+    }
+
+    /// Reading a pipe waits until somebody writes into it, which is never.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_the_place_of_a_file_does_not_stop_the_studio() {
+        let outer = TempFolder::new("pipe");
+        let folder = outer.path().join("project");
+        save(&Project::new("Shop"), &folder).unwrap();
+        for file in ["pages/home.json", JOURNAL] {
+            let place = folder.join(file);
+            let _ = fs::remove_file(&place);
+            let made = std::process::Command::new("mkfifo").arg(&place).status();
+            assert!(made.unwrap().success());
+            let (send, receive) = std::sync::mpsc::channel();
+            let own = folder.clone();
+            std::thread::spawn(move || send.send(load(&own).is_ok()));
+            let answer = receive.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(answer, Ok(file == JOURNAL), "{file}");
+            fs::remove_file(&place).unwrap();
+            save(&Project::new("Shop"), &folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_project_has_one_limit_for_all_its_files() {
+        let folder = TempFolder::new("huge");
+        let mut project = Project::new("Huge");
+        for number in 0..5 {
+            project.pages.push(Page::new(format!("p{number}"), "Page"));
+        }
+        save(&project, folder.path()).unwrap();
+        assert!(load_limited(folder.path(), 1 << 20).is_ok());
+        let error = load_limited(folder.path(), 500).unwrap_err().to_string();
+        assert!(error.contains("together"), "{error}");
+        assert_eq!(read_documents(folder.path()).len(), 7);
+        for number in 0..5 {
+            // This takes no room on the disk.
+            let file = folder.path().join(format!("pages/p{number}.json"));
+            let file = fs::File::options().write(true).open(file).unwrap();
+            file.set_len(MAX_DOCUMENT + 1).unwrap();
+        }
+        assert!(read_documents(folder.path()).len() == 2);
     }
 }

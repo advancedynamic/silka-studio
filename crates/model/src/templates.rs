@@ -975,7 +975,7 @@ fn values<const COUNT: usize>(pairs: [(&str, &str); COUNT]) -> BTreeMap<String, 
         .collect()
 }
 
-fn message(text: &str, tone: Tone) -> Action {
+pub(crate) fn message(text: &str, tone: Tone) -> Action {
     Step::ShowMessage {
         text: text.into(),
         tone,
@@ -987,13 +987,17 @@ fn go_to(page: &str) -> Action {
     Step::GoToPage { page: page.into() }.into()
 }
 
-fn named<'a>(kind: &str, name: &str, props: impl IntoIterator<Item = (&'a str, Value)>) -> Node {
+pub(crate) fn named<'a>(
+    kind: &str,
+    name: &str,
+    props: impl IntoIterator<Item = (&'a str, Value)>,
+) -> Node {
     let mut node = node(kind, props);
     node.name = name.into();
     node
 }
 
-fn input<'a>(
+pub(crate) fn input<'a>(
     kind: &str,
     name: &str,
     label: &str,
@@ -1005,12 +1009,12 @@ fn input<'a>(
     node
 }
 
-fn clickable(mut node: Node, actions: Vec<Action>) -> Node {
+pub(crate) fn clickable(mut node: Node, actions: Vec<Action>) -> Node {
     node.events.insert("click".into(), actions);
     node
 }
 
-fn row(name: &str, justify: Justify, children: Vec<Node>) -> Node {
+pub(crate) fn row(name: &str, justify: Justify, children: Vec<Node>) -> Node {
     let mut row = named("row", name, []);
     row.layout = Layout {
         width: Size::Fill,
@@ -1024,7 +1028,7 @@ fn row(name: &str, justify: Justify, children: Vec<Node>) -> Node {
 }
 
 /// The title of a page, with controls at the other end of the line.
-fn header(title: &str, controls: Vec<Node>) -> Node {
+pub(crate) fn header(title: &str, controls: Vec<Node>) -> Node {
     let mut heading = named(
         "heading",
         "title",
@@ -1090,7 +1094,7 @@ fn chart(
     chart
 }
 
-fn table(name: &str, source: &str, columns: &[Column], empty: &str) -> Node {
+pub(crate) fn table(name: &str, source: &str, columns: &[Column], empty: &str) -> Node {
     let mut table = named(
         "table",
         name,
@@ -1106,13 +1110,13 @@ fn table(name: &str, source: &str, columns: &[Column], empty: &str) -> Node {
 }
 
 /// The id [`finished`] gives to a component.
-fn id(page: &str, name: &str) -> String {
+pub(crate) fn id(page: &str, name: &str) -> String {
     format!("{page}-{name}")
 }
 
 /// Fills in the names and ids that were left empty. Ids come from the names,
 /// which makes the files of a template easy to read and always the same.
-fn finished(mut page: Page, project: &Project) -> Page {
+pub(crate) fn finished(mut page: Page, project: &Project) -> Page {
     let mut taken: HashSet<String> = project
         .variables
         .iter()
@@ -1140,7 +1144,7 @@ fn finished(mut page: Page, project: &Project) -> Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::check::{check, Severity};
+    use crate::check::check;
     use crate::document::validate;
     use crate::store;
     use crate::testing::TempFolder;
@@ -1153,13 +1157,9 @@ mod tests {
     fn templates_are_valid_and_have_no_problems() {
         for (key, project) in all() {
             assert_eq!(validate(&project), Ok(()), "{key}");
-            let problems = check(&project);
-            assert!(
-                problems.iter().all(|p| p.severity != Severity::Error),
-                "{key}: {problems:#?}"
-            );
-            // The example id is the one thing every new project is told about.
-            assert_eq!(problems.len(), 1, "{key}: {problems:#?}");
+            assert_eq!(check(&project), [], "{key}");
+            // Only a build says that the id is still the example.
+            assert!(crate::check::example_id(&project).is_some(), "{key}");
         }
     }
 

@@ -608,6 +608,10 @@ impl<'a> PageCode<'a> {
                 let (before, input) = self.lifted("input", self.record(env, input, at));
                 Done::answering(format!("app.sign_in({input}, {stay}).await")).after(before)
             }
+            Step::SetLanguage { .. } => self.missing(
+                at,
+                "The exported application has one language, so it cannot change it.",
+            ),
             Step::SignOut => match self.plan.sign_in() {
                 Some(_) => Done::plain("app.sign_out()"),
                 None => self.missing(at, "This application has no way to sign in."),

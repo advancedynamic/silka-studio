@@ -9,6 +9,8 @@
 //!   an event asks for.
 //! - `data` talks to web services and to the tables on this computer, away from
 //!   the thread that draws.
+//! - [`remote`] lets another program work with the player.
+//! - [`watch`] tells what an application does while it runs.
 //! - `view` draws every component of the catalog. Each has a component of its
 //!   own, so typing in one field rebuilds only what reads that field.
 
@@ -17,16 +19,19 @@ mod app;
 mod data;
 mod export;
 mod frame;
+mod live;
 mod parts;
 pub mod project;
+pub mod remote;
 mod scope;
 pub mod self_test;
 mod services;
 mod session;
 mod view;
+pub mod watch;
 
-pub use app::{app_view, message_app, player, player_view, player_with};
-pub use data::Limits;
+pub use app::{app_view, message_app, player, player_on, player_view, player_with};
+pub use data::{database, Limits};
 pub use project::LoadedProject;
 pub use services::{
     Answered, FileDialogs, Keychain, MemorySecrets, OpenAsk, OpenLink, SaveAsk, SecretStore,

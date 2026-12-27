@@ -46,6 +46,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use studio_model::language::{language_title, USUAL};
 use studio_model::store::{list_assets, read_asset};
 use studio_model::{Project, SourceKind, StoreError, Value};
 
@@ -176,7 +177,16 @@ pub fn export(
 }
 
 fn inside(path: &Path, folder: &Path) -> bool {
-    let full = |path: &Path| path.canonicalize().or_else(|_| std::path::absolute(path));
+    // A folder that is not there yet is where the folder around it really is,
+    // which a link in the path can hide.
+    let full = |path: &Path| -> std::io::Result<PathBuf> {
+        let path = std::path::absolute(path)?;
+        let real = path.ancestors().find_map(|around| {
+            let rest = path.strip_prefix(around).ok()?;
+            Some(around.canonicalize().ok()?.join(rest))
+        });
+        Ok(real.unwrap_or(path))
+    };
     match (full(path), full(folder)) {
         (Ok(path), Ok(folder)) => path.starts_with(folder),
         _ => false,
@@ -185,6 +195,32 @@ fn inside(path: &Path, folder: &Path) -> bool {
 
 const MARK: &str =
     "// Made by Silka Studio. The next export replaces this file, unless you change it.\n";
+
+/// The code has the texts of the main language in it, and nothing else yet.
+fn languages(project: &Project, plan: &Plan<'_>) {
+    let languages = &project.languages;
+    let titles: Vec<&str> = languages
+        .others
+        .iter()
+        .map(|language| language_title(&language.code))
+        .collect();
+    if !titles.is_empty() {
+        plan.todo(
+            "Languages",
+            format!(
+                "The exported application speaks only {}. The translations into {} are not in it.",
+                language_title(&languages.main),
+                titles.join(", ")
+            ),
+        );
+    }
+    if languages.main != USUAL {
+        plan.todo(
+            "Languages",
+            "Numbers and dates are written the English way, such as 1,234.50.",
+        );
+    }
+}
 
 fn files(
     project: &Project,
@@ -195,6 +231,7 @@ fn files(
 ) -> Result<BTreeMap<String, Vec<u8>>, ExportError> {
     let plan = Plan::new(project);
     plan.todos.replace(secrets);
+    languages(project, &plan);
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut guide: Vec<(String, String)> = Vec::new();
     let mut code: Vec<(String, String, String)> = Vec::new();
@@ -241,18 +278,6 @@ fn files(
         }
         there && icon.to_lowercase().ends_with(".png")
     });
-    let app = shell::AppParts {
-        icon: icon.map(str::to_string),
-        overlays: has("overlays"),
-        opened: state.opened,
-    };
-    let what = "The window: its settings, the menu, and what lies above the pages.";
-    code.push(("src/app.rs".into(), what.into(), shell::app(&plan, &app)));
-    code.push((
-        "src/pages/mod.rs".into(),
-        "The pages of the application.".into(),
-        pages,
-    ));
 
     // The pictures.
     let pictures = pictures(&plan, &mut assets);
@@ -266,12 +291,23 @@ fn files(
     }
 
     // The data last: by now every field that is used is known.
+    let mut followed = Vec::new();
     if !plan.sources.is_empty() {
         for source in &plan.sources {
             let module = data::module(&plan, source);
+            if module.code.contains("\nfn used(") {
+                followed.push(source.ident.as_str());
+            }
+            for (file, what) in module.assets {
+                if !assets.add(&file) {
+                    let what = format!("{what} “{file}” is missing.");
+                    plan.todo(source.source.name.as_str(), what);
+                }
+            }
             let place = match &source.source.kind {
                 SourceKind::Rest(_) => "from a web service",
                 SourceKind::Table(_) => "in a table on this computer",
+                SourceKind::Database(_) => "in a database",
                 SourceKind::Sample(_) => "that are part of the application",
             };
             let what = format!("The rows of `{}`, {place}.", source.source.name);
@@ -281,8 +317,25 @@ fn files(
             }
         }
         let what = "Where the data comes from.";
-        code.push(("src/data/mod.rs".into(), what.into(), shell::data(&plan)));
+        code.push((
+            "src/data/mod.rs".into(),
+            what.into(),
+            shell::data(&plan, &followed),
+        ));
     }
+    let app = shell::AppParts {
+        icon: icon.map(str::to_string),
+        overlays: has("overlays"),
+        opened: state.opened,
+        follows: !followed.is_empty(),
+    };
+    let what = "The window: its settings, the menu, and what lies above the pages.";
+    code.push(("src/app.rs".into(), what.into(), shell::app(&plan, &app)));
+    code.push((
+        "src/pages/mod.rs".into(),
+        "The pages of the application.".into(),
+        pages,
+    ));
 
     let rows: Vec<(String, String)> = plan
         .sources
@@ -327,9 +380,20 @@ fn files(
             format!("{MARK}{text}").into_bytes(),
         );
     }
-    let list: String = kit
+    let mut kit_modules: Vec<&str> = kit.iter().map(|(name, _)| *name).collect();
+    if kit_modules.contains(&"server") {
+        kit_modules.push("database");
+        kit_modules.sort_unstable();
+        for (name, text) in kit::database() {
+            files.insert(
+                format!("src/kit/database/{name}.rs"),
+                format!("{MARK}{text}").into_bytes(),
+            );
+        }
+    }
+    let list: String = kit_modules
         .iter()
-        .map(|(name, _)| format!("pub mod {name};\n"))
+        .map(|name| format!("pub mod {name};\n"))
         .collect();
     files.insert(
         "src/kit/mod.rs".into(),
@@ -349,7 +413,14 @@ fn files(
         .iter()
         .map(|name| format!("pub mod {name};\n"))
         .collect();
-    let title = project.name.replace(['\n', '\r'], " ").trim().to_string();
+    // Letters nobody can see are left out: TOML writes them differently.
+    let title: String = project
+        .name
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control() && !c.escape_debug().to_string().starts_with("\\u{"))
+        .collect();
+    let title = title.trim().to_string();
     files.insert(
         "src/lib.rs".into(),
         format!("{MARK}//! {title}\n\n{list}").into_bytes(),
@@ -377,6 +448,8 @@ fn files(
         silka: &options.silka,
         rest: has_kit("rest"),
         table: has_kit("sqlite"),
+        browser: has_kit("oauth"),
+        database: has_kit("server"),
     });
     files.insert("Cargo.toml".into(), cargo.into_bytes());
     for (path, bytes) in assets.files {
@@ -547,7 +620,14 @@ fn package_name(name: &str) -> String {
     // These would hide a crate the project needs, or a folder of cargo.
     match name {
         "silka" | "test" | "core" | "std" | "alloc" | "chrono" | "ureq" | "rusqlite"
-        | "serde-json" | "build" | "deps" | "examples" | "incremental" => format!("{name}-app"),
+        | "serde-json" | "aws-lc-rs" | "build" | "deps" | "examples" | "incremental" => {
+            format!("{name}-app")
+        }
+        _ if kit::DATABASE_CRATES.contains(&name.replace('-', "_").as_str())
+            || kit::DATABASE_CRATES.contains(&name) =>
+        {
+            format!("{name}-app")
+        }
         _ => name.to_string(),
     }
 }

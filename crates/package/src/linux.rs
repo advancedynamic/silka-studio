@@ -428,4 +428,38 @@ mod tests {
         let script = String::from_utf8(files["my-shop-1.2.3/install.sh"].1.clone()).unwrap();
         assert!(!script.contains("@ID@") && !script.contains("@NAME@") && !script.contains('\r'));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_is_not_run_by_the_install_script() {
+        let work = crate::files::WorkFolder::new().unwrap();
+        let mark = work.path().join("mark");
+        let touch = format!("touch {}", mark.display());
+        for name in [
+            format!("a'; {touch}; '"),
+            format!("$({touch})"),
+            format!("`{touch}`"),
+            format!("@ID@'\"\\'; {touch} #"),
+        ] {
+            let mut app = app(Target::LinuxX64);
+            app.name = crate::names::one_line(&name);
+            let own = work.path().join("unpacked");
+            let bytes = tar_gz_package(&app).unwrap();
+            tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()))
+                .unpack(&own)
+                .unwrap();
+            let folder = own.join(format!("{}-{}", app.plain_name, app.version));
+            let done = std::process::Command::new("/bin/sh")
+                .arg(folder.join("install.sh"))
+                .env("HOME", work.path().join("home"))
+                .env("XDG_DATA_HOME", work.path().join("home/data"))
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+            assert!(!mark.exists(), "{name}");
+            let said = String::from_utf8_lossy(&done.stdout).into_owned();
+            assert!(said.contains(&app.name), "{said}");
+        }
+    }
 }

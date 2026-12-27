@@ -5,7 +5,7 @@
 //! when one of them changes.
 
 mod charts;
-mod data;
+pub(crate) mod data;
 mod inputs;
 mod look;
 mod navigation;
@@ -194,11 +194,11 @@ fn dressed(layout: &Layout, inner: View) -> View {
 
 // -- values -----------------------------------------------------------------
 
-fn text_of(session: &Session, part: &Part, place: &Place, key: &str) -> String {
+pub(crate) fn text_of(session: &Session, part: &Part, place: &Place, key: &str) -> String {
     session.prop(part, place, key).to_text()
 }
 
-fn truthy(session: &Session, part: &Part, place: &Place, key: &str) -> bool {
+pub(crate) fn truthy(session: &Session, part: &Part, place: &Place, key: &str) -> bool {
     studio_model::formula::truthy(&session.prop(part, place, key))
 }
 
@@ -222,6 +222,16 @@ fn texts_of(session: &Session, part: &Part, place: &Place, key: &str) -> Vec<Str
             .filter(|text| !text.is_empty())
             .collect(),
     }
+}
+
+/// What is shown for the texts of [`texts_of`]: the values stay the same in
+/// every language, because formulas and services know them.
+fn shown_texts(session: &Session, texts: &[String]) -> Vec<String> {
+    let loaded = session.project();
+    texts
+        .iter()
+        .map(|text| loaded.project.shown(text).to_string())
+        .collect()
 }
 
 /// Whether a component and everything around it is switched on.

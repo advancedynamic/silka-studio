@@ -22,6 +22,11 @@ pub enum Kind {
     Json,
 }
 
+/// The number of a row. SQLite also knows it as `rowid`, but a table may have a
+/// column of that name; no name in `data` starts with `_`. The key can so get
+/// another name without losing the rows.
+const NUMBER: &str = "_rowid_";
+
 pub struct Table {
     pub name: &'static str,
     /// Filled by the database with 1, 2, 3 and so on.
@@ -34,7 +39,7 @@ pub struct Table {
 impl Table {
     pub fn list(&self, file: &Path) -> Result<Vec<Value>> {
         let database = self.open(file)?;
-        let sql = format!("{} ORDER BY \"{}\"", self.select(), self.key);
+        let sql = format!("{} ORDER BY {NUMBER}", self.select());
         let mut statement = database.prepare(&sql).map_err(failed)?;
         let rows = statement
             .query_map([], |row| self.record(row))
@@ -68,10 +73,9 @@ impl Table {
         let (names, mut values) = self.columns_of(changes)?;
         if !names.is_empty() {
             let sql = format!(
-                "UPDATE \"{}\" SET \"{}\" = ? WHERE \"{}\" = ?",
+                "UPDATE \"{}\" SET \"{}\" = ? WHERE {NUMBER} = ?",
                 self.name,
-                names.join("\" = ?, \""),
-                self.key
+                names.join("\" = ?, \"")
             );
             values.push(to_sql(key));
             database
@@ -83,7 +87,7 @@ impl Table {
 
     pub fn delete(&self, file: &Path, key: &Value) -> Result {
         let database = self.open(file)?;
-        let sql = format!("DELETE FROM \"{}\" WHERE \"{}\" = ?", self.name, self.key);
+        let sql = format!("DELETE FROM \"{}\" WHERE {NUMBER} = ?", self.name);
         match database.execute(&sql, [to_sql(key)]).map_err(failed)? {
             0 => Err(gone()),
             _ => Ok(()),
@@ -107,20 +111,29 @@ impl Table {
             .map(|(name, kind)| format!(", \"{name}\" {}", sql_type(*kind)))
             .collect();
         let sql = format!(
-            "CREATE TABLE IF NOT EXISTS \"{}\" (\"{}\" INTEGER PRIMARY KEY{columns})",
+            "CREATE TABLE IF NOT EXISTS \"{}\" (\"{}\" INTEGER PRIMARY KEY AUTOINCREMENT{columns})",
             self.name, self.key
         );
         database.execute(&sql, []).map_err(failed)?;
-        let there: Vec<String> = database
-            .prepare("SELECT name FROM pragma_table_info(?)")
+        let there: Vec<(String, bool)> = database
+            .prepare("SELECT name, pk > 0 FROM pragma_table_info(?)")
             .and_then(|mut statement| {
                 statement
-                    .query_map([self.name], |row| row.get(0))?
+                    .query_map([self.name], |row| Ok((row.get(0)?, row.get(1)?)))?
                     .collect()
             })
             .map_err(failed)?;
         for (name, kind) in self.columns {
-            if !there.iter().any(|column| column == name) {
+            if there
+                .iter()
+                .any(|(column, is_key)| column == name && *is_key)
+            {
+                // Writing to it would give the row another number.
+                return Err(Error(format!(
+                    "“{name}” was the key of this table before. Choose another name for the field."
+                )));
+            }
+            if !there.iter().any(|(column, _)| column == name) {
                 let kind = sql_type(*kind);
                 let sql = format!("ALTER TABLE \"{}\" ADD COLUMN \"{name}\" {kind}", self.name);
                 database.execute(&sql, []).map_err(failed)?;
@@ -145,11 +158,11 @@ impl Table {
             .iter()
             .map(|(name, _)| format!(", \"{name}\""))
             .collect();
-        format!("SELECT \"{}\"{columns} FROM \"{}\"", self.key, self.name)
+        format!("SELECT {NUMBER}{columns} FROM \"{}\"", self.name)
     }
 
     fn find(&self, database: &Connection, key: Sql) -> Result<Value> {
-        let sql = format!("{} WHERE \"{}\" = ?", self.select(), self.key);
+        let sql = format!("{} WHERE {NUMBER} = ?", self.select());
         match database.query_row(&sql, [key], |row| self.record(row)) {
             Err(rusqlite::Error::QueryReturnedNoRows) => Err(gone()),
             other => other.map_err(failed),

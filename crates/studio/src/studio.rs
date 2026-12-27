@@ -25,12 +25,14 @@ use studio_model::document::{Node, NodeId, Page, PageId, Project};
 use studio_model::editor::{Edit, EditOutcome, Editor};
 
 use crate::actions::ActionsState;
+use crate::assistant::AssistantState;
 use crate::build_dialog::BuildState;
 use crate::canvas::CanvasState;
 use crate::data::DataState;
 use crate::dialogs::Dialog;
 use crate::files::{Disk, Request};
 use crate::git::HistoryState;
+use crate::languages::LanguagesState;
 use crate::popup::Popup;
 use crate::preview::PreviewState;
 use crate::settings::Settings;
@@ -58,6 +60,8 @@ pub enum RightTab {
 pub enum BottomTab {
     #[default]
     Problems,
+    /// What the running application does.
+    Preview,
     Data,
     History,
 }
@@ -208,10 +212,12 @@ pub struct State {
 
     // What the parts of the window that have a module of their own remember.
     pub actions: ActionsState,
+    pub assistant: AssistantState,
     pub build: BuildState,
     pub canvas: CanvasState,
     pub data: DataState,
     pub history: HistoryState,
+    pub languages: LanguagesState,
     pub preview: PreviewState,
     pub(crate) exit: RefCell<Rc<dyn Fn()>>,
 }
@@ -245,6 +251,7 @@ impl Deref for Studio {
 impl Studio {
     pub fn new(rt: &Runtime, places: Places) -> Self {
         let settings = Settings::load(&places.data);
+        let assistant = AssistantState::new(rt, &places.data);
         Self(Rc::new(State {
             tasks: OnceCell::new(),
             places,
@@ -289,9 +296,11 @@ impl Studio {
             found: rt.signal(Rc::default()),
             checking: Cell::default(),
             actions: ActionsState::new(rt),
+            assistant,
             build: BuildState::new(rt),
             canvas: CanvasState::new(rt),
             data: DataState::new(rt),
+            languages: LanguagesState::new(rt),
             history: HistoryState::new(rt),
             preview: PreviewState::new(rt),
             exit: RefCell::new(Rc::new(|| {})),
@@ -374,6 +383,7 @@ impl Studio {
         self.search.set(String::new());
         self.closed.set(BTreeSet::new());
         self.popup.set(Popup::default());
+        self.assistant_starts_over();
         self.bump();
         self.focus_on(if self.editor.borrow().is_some() {
             "canvas"

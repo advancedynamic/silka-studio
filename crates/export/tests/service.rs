@@ -13,7 +13,7 @@ use common::{node, on};
 use studio_model::templates::blank;
 use studio_model::{
     Action, DataSource, Field, Header, HeaderValue, Method, Operation, Purpose, QueryItem,
-    RestSource, SourceKind, Step, Value, VariableKind,
+    RestSource, SourceKind, Step, Value, Variable, VariableKind,
 };
 
 /// Keeps people in memory and writes down what was asked.
@@ -118,7 +118,10 @@ fn records_are_loaded_added_changed_and_deleted() {
         headers: vec![Header::new("Accept-Language", HeaderValue::text("id"))],
         operations: vec![
             Operation {
-                query: vec![QueryItem::new("sort", "first name & more")],
+                query: vec![
+                    QueryItem::new("sort", "first name & more"),
+                    QueryItem::new("city", "{city}"),
+                ],
                 ..Operation::new("list", Purpose::List, Method::Get, "/people")
             }
             .rows_at("data.people"),
@@ -139,6 +142,9 @@ fn records_are_loaded_added_changed_and_deleted() {
     let mut people = DataSource::new("people", SourceKind::Rest(rest));
     people.fields = vec![Field::new("name", "Name", VariableKind::Text)];
     project.sources.push(people);
+    project
+        .variables
+        .push(Variable::new("city", VariableKind::Text));
     let source = || "people".to_string();
     let named = |name: &str| [("name".to_string(), Value::text(name))].into();
     let steps = [
@@ -192,10 +198,16 @@ fn records_are_loaded_added_changed_and_deleted() {
         "POST /v1/people id {\"name\":\"Chen & co\"}",
         "PUT /v1/people/2 id {\"name\":\"Benny\"}",
         "DELETE /v1/people/1 id",
+        // The rows were loaded again, once, when the variable changed.
+        "GET /v1/people?sort=first%20name%20%26%20more&city=Rome id",
     ] {
         assert!(
             log.iter().any(|line| line == wanted),
             "{wanted} is not in {log:#?}"
         );
     }
+    assert!(
+        !log.iter().any(|line| line.contains("city=Ro ")),
+        "{log:#?}"
+    );
 }

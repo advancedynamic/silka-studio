@@ -1,16 +1,16 @@
-//! Takes passwords, tokens and keys out of the pages and the variables before
-//! any code is made from them. The data sources do the same for themselves,
-//! because there the exported application can ask for what is missing.
+//! Takes passwords, tokens and keys out of the pages, the variables and
+//! the databases before any code is made from them. Web services do the same for
+//! themselves, because there the exported application can ask for what is missing.
 
 use serde_json::{Map, Value as Json};
-use studio_model::{Project, Value};
+use studio_model::{DatabaseSource, Project, SourceKind, Value};
 
 use crate::plan::is_secret;
 use crate::Todo;
 
 const LEFT_OUT: &str = "A password, token or key is written here. The export leaves it empty.";
 
-/// The same project without secrets in its pages and variables, and where they were.
+/// The same project without the secrets named above, and where they were.
 pub fn without_secrets(project: &Project) -> (Project, Vec<Todo>) {
     let mut clean = project.clone();
     let mut todos = Vec::new();
@@ -50,6 +50,17 @@ pub fn without_secrets(project: &Project) -> (Project, Vec<Todo>) {
             todos.append(&mut search.found);
         }
     }
+    for source in &mut clean.sources {
+        if let SourceKind::Database(base) = &mut source.kind {
+            let mut search = Search {
+                page: String::new(),
+                place: source.name.clone(),
+                found: Vec::new(),
+            };
+            search.database(base);
+            todos.append(&mut search.found);
+        }
+    }
     if let Some(sign_in) = &mut clean.sign_in {
         let mut search = Search {
             page: String::new(),
@@ -69,6 +80,46 @@ struct Search {
 }
 
 impl Search {
+    fn database(&mut self, base: &mut DatabaseSource) {
+        if is_secret("", &Value::Text(base.password.clone())) {
+            // The application asks for the password under this name.
+            base.password = "database password".into();
+            self.report();
+        }
+        // `user:password@server?password=…`, copied from another program.
+        for part in [&mut base.host, &mut base.database] {
+            let after = part.rsplit('@').next().unwrap_or_default();
+            let only = after.split(['?', ';']).next().unwrap_or_default();
+            if only != part.as_str() {
+                *part = only.to_string();
+                self.report();
+            }
+            self.text("", false, part);
+        }
+        for query in &mut base.queries {
+            let split = |c: char| c.is_whitespace() || "'\"`(),;=".contains(c);
+            let words: Vec<String> = query
+                .sql
+                .split(split)
+                .filter(|word| is_secret("", &Value::Text(word.to_string())))
+                .map(str::to_string)
+                .collect();
+            for word in words {
+                query.sql = query.sql.replace(&word, "");
+                self.report();
+            }
+            for one in &mut query.parameters {
+                let Ok(mut json) = serde_json::to_value(&one.value) else {
+                    continue;
+                };
+                self.value(&one.name, &mut json);
+                if let Ok(value) = serde_json::from_value(json) {
+                    one.value = value;
+                }
+            }
+        }
+    }
+
     fn value(&mut self, name: &str, json: &mut Json) {
         match json {
             Json::String(text) => self.text(name, false, text),

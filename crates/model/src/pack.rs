@@ -127,6 +127,17 @@ impl Pack {
         Self::new(files)
     }
 
+    /// The same without the example rows, which only the canvas shows. They can
+    /// be real records, and a finished application can be taken apart.
+    pub fn without_examples(mut self) -> Result<Self, PackError> {
+        let mut project = self.project()?;
+        for source in &mut project.sources {
+            source.sample_rows.clear();
+        }
+        self.files.extend(store::to_files(&project)?);
+        Ok(self)
+    }
+
     pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.files
     }
@@ -186,19 +197,21 @@ impl Pack {
         Self::read(&mut io::Cursor::new(bytes), bytes.len() as u64)
     }
 
-    /// Opens a `.pack` file, or an executable with a pack at its end.
+    /// Opens a `.pack` file, or an executable with a pack at its end. In a
+    /// Windows program a signature may follow the pack.
     pub fn open(path: &Path) -> Result<Self, PackError> {
         let mut file = io::BufReader::new(fs::File::open(path)?);
         let length = file.seek(SeekFrom::End(0))?;
-        let start = match appended_at(&mut file, length)? {
-            Some(start) => start,
-            None => {
-                file.seek(SeekFrom::Start(0))?;
-                return Self::read(&mut file, length);
+        let mut ends = vec![length];
+        ends.extend(signature_at(&mut file, length)?);
+        for end in ends {
+            if let Some(start) = appended_at(&mut file, end)? {
+                file.seek(SeekFrom::Start(start))?;
+                return Self::read(&mut file, end - FOOTER - start);
             }
-        };
-        file.seek(SeekFrom::Start(start))?;
-        Self::read(&mut file, length - FOOTER - start)
+        }
+        file.seek(SeekFrom::Start(0))?;
+        Self::read(&mut file, length)
     }
 
     /// Reads a pack of `length` bytes. Sizes in the pack are only believed as
@@ -319,7 +332,51 @@ pub fn appendix(pack: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Where a pack at the end of a file starts, if there is one.
+/// Where the signature of a Windows program starts. It is behind everything
+/// else in the file, so the pack ends right there. `None` for every other file
+/// and for a program without a signature.
+fn signature_at(file: &mut (impl Read + Seek), length: u64) -> io::Result<Option<u64>> {
+    let mut bytes = |at: u64, count: usize| -> io::Result<Option<Vec<u8>>> {
+        if at.checked_add(count as u64).is_none_or(|end| end > length) {
+            return Ok(None);
+        }
+        let mut bytes = vec![0; count];
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut bytes)?;
+        Ok(Some(bytes))
+    };
+    let number = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .rev()
+            .fold(0_u64, |all, byte| all << 8 | u64::from(*byte))
+    };
+    let Some(start) = bytes(0, 64)?.filter(|head| head.starts_with(b"MZ")) else {
+        return Ok(None);
+    };
+    let start = number(&start[0x3C..0x40]);
+    // The mark, 20 bytes about the file, and then what is of interest here.
+    let optional = start + 24;
+    let Some(head) = bytes(start, 26)?.filter(|head| head.starts_with(b"PE\0\0")) else {
+        return Ok(None);
+    };
+    let directories = match number(&head[24..26]) {
+        0x010B => optional + 96,
+        0x020B => optional + 112,
+        _ => return Ok(None),
+    };
+    const SIGNATURE: u64 = 4;
+    let Some(entry) = bytes(directories - 4, 4)?
+        .filter(|count| number(count) > SIGNATURE)
+        .and(bytes(directories + 8 * SIGNATURE, 8)?)
+    else {
+        return Ok(None);
+    };
+    let (at, size) = (number(&entry[..4]), number(&entry[4..]));
+    Ok((size != 0 && at <= length).then_some(at))
+}
+
+/// Where a pack that ends at `length` starts, if there is one.
 fn appended_at(file: &mut (impl Read + Seek), length: u64) -> Result<Option<u64>, PackError> {
     if length < FOOTER {
         return Ok(None);

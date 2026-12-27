@@ -36,6 +36,7 @@ pub fn run(places: Places) -> silka::Result {
     let folder = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     let ui = app(places).headless(shell::view);
     let studio: Studio = ui.env().expect("app() provides the Studio");
+    studio.sweep_previews();
     if let Some(folder) = folder {
         studio.open(&folder);
     } else {
@@ -84,6 +85,7 @@ fn connect(config: WindowConfig, ui: AppRuntime, studio: Studio) -> WindowConfig
                     Pick::Image => dialog
                         .filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif", "svg"])
                         .pick_file(),
+                    Pick::File(name, endings) => dialog.filter(name, endings).pick_file(),
                 };
                 if let Some(path) = chosen {
                     (request.then)(path);

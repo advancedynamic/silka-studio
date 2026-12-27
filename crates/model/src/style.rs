@@ -72,22 +72,22 @@ pub const COLORS: &[ColorName] = &[
     },
     ColorName {
         token: "label",
-        title: "Label",
+        title: "Text",
         rgba: [0x000000FF, 0xFFFFFFFF, 0x020617FF, 0xF8FAFCFF],
     },
     ColorName {
         token: "secondary_label",
-        title: "Secondary label",
+        title: "Text, lighter",
         rgba: [0x3C3C4399, 0xEBEBF599, 0x64748BFF, 0x94A3B8FF],
     },
     ColorName {
         token: "tertiary_label",
-        title: "Tertiary label",
+        title: "Text, very light",
         rgba: [0x3C3C434D, 0xEBEBF54D, 0x94A3B8FF, 0x64748BFF],
     },
     ColorName {
         token: "disabled_label",
-        title: "Disabled label",
+        title: "Text, switched off",
         rgba: [0x3C3C432E, 0xEBEBF52E, 0xCBD5E1FF, 0x475569FF],
     },
     ColorName {
@@ -112,22 +112,22 @@ pub const COLORS: &[ColorName] = &[
     },
     ColorName {
         token: "on_accent",
-        title: "On accent",
+        title: "Text on accent",
         rgba: [0xFFFFFFFF, 0xFFFFFFFF, 0xF8FAFCFF, 0xF8FAFCFF],
     },
     ColorName {
         token: "destructive",
-        title: "Destructive",
+        title: "Danger",
         rgba: [0xFF3B30FF, 0xFF453AFF, 0xDC2626FF, 0xEF4444FF],
     },
     ColorName {
         token: "destructive_hover",
-        title: "Destructive hover",
+        title: "Danger, hovered",
         rgba: [0xE02D22FF, 0xFF6961FF, 0xB91C1CFF, 0xF87171FF],
     },
     ColorName {
         token: "on_destructive",
-        title: "On destructive",
+        title: "Text on danger",
         rgba: [0xFFFFFFFF, 0xFFFFFFFF, 0xF8FAFCFF, 0xF8FAFCFF],
     },
     ColorName {
@@ -152,7 +152,7 @@ pub const COLORS: &[ColorName] = &[
     },
     ColorName {
         token: "scrim",
-        title: "Scrim",
+        title: "Shade behind dialogs",
         rgba: [0x00000033, 0x00000073, 0x02061766, 0x020617A6],
     },
 ];

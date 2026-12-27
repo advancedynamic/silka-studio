@@ -255,15 +255,28 @@ fn open_dialog(tree: &RenderTree) -> Option<NodeId> {
     })
 }
 
-/// Where to begin in a dialog: in its first field, or else on its last button,
-/// which is the one that says yes.
+/// Where to begin in a dialog: in its first field, when that is in sight, or
+/// else on its last button, which is the one that says yes.
 fn start_of(tree: &RenderTree, dialog: NodeId) -> Option<NodeId> {
     let mut all = Vec::new();
     collect(tree, dialog, &mut all);
     all.iter()
         .copied()
-        .find(|n| is_text(tree, *n))
+        .find(|n| is_text(tree, *n) && in_sight(tree, *n, dialog))
         .or(all.last().copied())
+}
+
+/// Not scrolled away, where somebody would type without seeing it.
+fn in_sight(tree: &RenderTree, node: NodeId, dialog: NodeId) -> bool {
+    let middle = tree.bounds(node).center();
+    let mut at = tree.parent(node);
+    while let Some(outer) = at.filter(|outer| *outer != dialog) {
+        if !tree.bounds(outer).contains(middle) {
+            return false;
+        }
+        at = tree.parent(outer);
+    }
+    true
 }
 
 fn collect(tree: &RenderTree, node: NodeId, into: &mut Vec<NodeId>) {
@@ -503,6 +516,9 @@ impl Host {
     /// Something a screen reader asks for.
     pub fn access_action(&mut self, ui: &mut AppRuntime, request: &AccessActionRequest) {
         match request.action {
+            // A component on the canvas or a row can lie below something else.
+            AccessAction::Click
+                if silka::widgets::design_surface::apply_access_action(ui.tree(), request) => {}
             AccessAction::Click | AccessAction::ShowContextMenu => {
                 let Some(at) = ui
                     .tree()

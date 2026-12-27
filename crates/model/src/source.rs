@@ -1,8 +1,9 @@
-//! Where data comes from: a web service, a table on this computer, or rows
-//! typed into the Studio.
+//! Where data comes from: a web service, a database server, a table on this
+//! computer, or rows typed into the Studio.
 
 use serde::{Deserialize, Serialize};
 
+use crate::database::{sql_parts, DatabaseSource, SqlPart};
 use crate::document::{Extra, PageId, Record, Value, VariableKind};
 use crate::formula::{self, ExprKind, TemplatePart};
 
@@ -14,7 +15,9 @@ pub struct DataSource {
     pub name: String,
     pub kind: SourceKind,
     /// The field that identifies a row. A [`SourceKind::Table`] fills it by
-    /// itself with 1, 2, 3 and so on; it is not listed in `fields`.
+    /// itself with 1, 2, 3 and so on; it is not listed in `fields`. Empty for
+    /// a table of a [`SourceKind::Database`] without a key: its rows can be
+    /// shown and added, not changed.
     #[serde(default = "id_field")]
     pub key_field: String,
     /// What a row looks like. For a table this is its complete definition;
@@ -40,6 +43,7 @@ pub enum SourceKind {
     Rest(RestSource),
     Table(TableSource),
     Sample(SampleSource),
+    Database(DatabaseSource),
 }
 
 /// One field of a row.
@@ -51,6 +55,12 @@ pub struct Field {
     pub kind: VariableKind,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+    /// The server fills it in, so a form does not ask for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
+    /// A date that also has a time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_time: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -62,6 +72,8 @@ impl Field {
             title: title.into(),
             kind,
             required: false,
+            automatic: false,
+            with_time: false,
             extra: Extra::new(),
         }
     }
@@ -185,9 +197,18 @@ pub struct Operation {
     pub path: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub query: Vec<QueryItem>,
-    /// Sent as JSON; nothing when empty.
+    /// What is sent, usually a record. When it is empty, an operation that
+    /// creates or updates sends the record it is given, see
+    /// [`Operation::sent_body`]; every other operation sends nothing.
     #[serde(default, skip_serializing_if = "crate::value::Value::is_empty")]
     pub body: Value,
+    #[serde(default, skip_serializing_if = "BodyKind::is_json")]
+    pub body_kind: BodyKind,
+    /// The fields of the body that are files, for [`BodyKind::Multipart`].
+    /// Their value is the path of a file the person chose in a file picker; the
+    /// runtime sends no other file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
     /// Where the rows are in the answer, for example `data.items`. Empty when
     /// the answer is the list itself. See [`Value::at_path`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -212,6 +233,8 @@ impl Operation {
             path: path.into(),
             query: Vec::new(),
             body: Value::Empty,
+            body_kind: BodyKind::Json,
+            files: Vec::new(),
             rows_path: String::new(),
             pagination: Pagination::None,
             extra: Extra::new(),
@@ -221,6 +244,24 @@ impl Operation {
     pub fn body(mut self, body: impl Into<Value>) -> Self {
         self.body = body.into();
         self
+    }
+
+    pub fn body_kind(mut self, kind: BodyKind) -> Self {
+        self.body_kind = kind;
+        self
+    }
+
+    /// The body with the usual one filled in: creating and updating send the
+    /// record.
+    pub fn sent_body(&self) -> Value {
+        let changes = matches!(self.purpose, Purpose::Create | Purpose::Update);
+        if self.method == Method::Get {
+            Value::Empty
+        } else if self.body.is_empty() && changes {
+            Value::formula("input")
+        } else {
+            self.body.clone()
+        }
     }
 
     pub fn rows_at(mut self, path: impl Into<String>) -> Self {
@@ -233,7 +274,13 @@ impl Operation {
 pub struct QueryItem {
     pub name: String,
     /// Left out of the address when it is empty.
+    #[serde(default)]
     pub value: Value,
+    /// The name of a secret that is sent instead of `value`, for a service that
+    /// wants its key in the address. It is asked for and kept like the secret
+    /// of a header, and is never part of an error message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -243,14 +290,53 @@ impl QueryItem {
         Self {
             name: name.into(),
             value: value.into(),
+            secret: None,
             extra: Extra::new(),
         }
+    }
+
+    /// A secret by the name it is asked for, never the secret itself.
+    pub fn secret(name: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self {
+            secret: Some(secret.into()),
+            ..Self::new(name, Value::Empty)
+        }
+    }
+}
+
+/// How the body of a request is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyKind {
+    #[default]
+    Json,
+    /// `name=Ana&city=Rome`, as a simple form of a web page sends it.
+    Form,
+    /// Parts, some of which can be files. See [`Operation::files`].
+    Multipart,
+}
+
+impl BodyKind {
+    pub const ALL: [Self; 3] = [Self::Json, Self::Form, Self::Multipart];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Form => "Form fields",
+            Self::Multipart => "Form fields and files",
+        }
+    }
+
+    pub fn is_json(&self) -> bool {
+        *self == Self::Json
     }
 }
 
 /// What an operation is for. The record actions and the loading of rows find
 /// their operation by it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Purpose {
     List,
@@ -362,8 +448,12 @@ impl Pagination {
 pub struct SignIn {
     /// A [`SourceKind::Rest`] source.
     pub source: String,
-    /// The operation that takes `input` and answers with a token.
+    /// The operation that takes `input` and answers with a token. With `oauth`
+    /// it is the one that says who signed in, or empty.
     pub operation: String,
+    /// Signing in on a page of the service, in the browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuth>,
     /// Where the token is in the answer, for example `data.token`.
     pub token_path: String,
     /// Where the user is in the answer; becomes `user` in formulas.
@@ -384,6 +474,45 @@ pub struct SignIn {
     pub extra: Extra,
 }
 
+/// Signing in with OAuth 2: the browser of the system opens the page of the
+/// service, and comes back to an address on this computer. The password never
+/// passes through the application, and PKCE takes the place of a secret of the
+/// application, which could not be kept secret.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OAuth {
+    /// The page for signing in, for example `https://login.example.com/authorize`.
+    pub authorize_url: String,
+    /// Where the answer of that page becomes a token.
+    pub token_url: String,
+    /// The public id the service gave the application.
+    pub client_id: String,
+    /// What the application may do, with spaces between.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub scopes: String,
+    /// The port of `http://127.0.0.1:port/`, for a service that wants the exact
+    /// address. `None` takes a free one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl OAuth {
+    pub fn new(
+        authorize_url: impl Into<String>,
+        token_url: impl Into<String>,
+        client_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            authorize_url: authorize_url.into(),
+            token_url: token_url.into(),
+            client_id: client_id.into(),
+            ..Self::default()
+        }
+    }
+}
+
 fn authorization() -> String {
     "Authorization".into()
 }
@@ -401,6 +530,7 @@ impl SignIn {
         Self {
             source: source.into(),
             operation: operation.into(),
+            oauth: None,
             token_path: "token".into(),
             user_path: "user".into(),
             roles_path: "user.roles".into(),
@@ -465,9 +595,18 @@ impl DataSource {
             SourceKind::Rest(rest) => &rest.operations,
             _ => &[],
         };
+        let queries = match &self.kind {
+            SourceKind::Database(database) => &database.queries[..],
+            _ => &[],
+        };
         operations
             .iter()
             .flat_map(|op| op.query.iter().map(|item| &item.value).chain([&op.body]))
+            .chain(
+                queries
+                    .iter()
+                    .flat_map(|query| query.parameters.iter().map(|one| &one.value)),
+            )
     }
 }
 
@@ -553,9 +692,7 @@ pub fn exposed_secrets(source: &DataSource) -> Vec<ExposedSecret> {
         "Turn it into a secret. The application then asks for it and keeps it safe.";
     const AS_HEADER: &str =
         "Send it in a header that is a secret, or let the person enter it in an input.";
-    let SourceKind::Rest(rest) = &source.kind else {
-        return Vec::new();
-    };
+    const ONLY_NAME: &str = "Enter only a name for the secret, such as “api key”. The application asks for the secret itself.";
     let mut found = Vec::new();
     let mut add = |what: String, fix: &str| {
         found.push(ExposedSecret {
@@ -564,6 +701,14 @@ pub fn exposed_secrets(source: &DataSource) -> Vec<ExposedSecret> {
             ),
             fix: fix.into(),
         });
+    };
+    let rest = match &source.kind {
+        SourceKind::Rest(rest) => rest,
+        SourceKind::Database(database) => {
+            database_secrets(source, database, &mut add);
+            return found;
+        }
+        SourceKind::Table(_) | SourceKind::Sample(_) => return found,
     };
     for header in &rest.headers {
         let name = &header.name;
@@ -575,10 +720,7 @@ pub fn exposed_secrets(source: &DataSource) -> Vec<ExposedSecret> {
             }
             HeaderValue::Secret { secret, prefix, .. } => {
                 if is_key_like(secret) || looks_secret(prefix) {
-                    add(
-                        format!("The header “{name}”"),
-                        "Enter only a name for the secret, such as “api key”. The application asks for the secret itself.",
-                    );
+                    add(format!("The header “{name}”"), ONLY_NAME);
                 }
             }
         }
@@ -594,8 +736,10 @@ pub fn exposed_secrets(source: &DataSource) -> Vec<ExposedSecret> {
             add(format!("The path of “{name}”"), AS_HEADER);
         }
         for item in &operation.query {
-            if value_has_secret(&item.name, &item.value) {
-                add(format!("“{}” in “{name}”", item.name), AS_HEADER);
+            if item.secret.as_deref().is_some_and(is_key_like) {
+                add(format!("“{}” in “{name}”", item.name), ONLY_NAME);
+            } else if value_has_secret(&item.name, &item.value) {
+                add(format!("“{}” in “{name}”", item.name), AS_SECRET);
             }
         }
         if value_has_secret("", &operation.body) {
@@ -603,6 +747,49 @@ pub fn exposed_secrets(source: &DataSource) -> Vec<ExposedSecret> {
         }
     }
     found
+}
+
+fn database_secrets(
+    source: &DataSource,
+    database: &DatabaseSource,
+    add: &mut dyn FnMut(String, &str),
+) {
+    let title = &source.name;
+    if is_key_like(&database.password) {
+        add(
+            format!("The password of “{title}”"),
+            "Enter only a name for it, such as “database password”. The application asks for the password itself.",
+        );
+    }
+    // `user:password@server`, as in the address of a connection.
+    if [&database.host, &database.database]
+        .iter()
+        .any(|text| text.contains('@') || address_has_secret(text) || looks_secret(text))
+    {
+        add(
+            format!("The server of “{title}”"),
+            "Enter only the name of the server. The application asks for the password.",
+        );
+    }
+    const AS_INPUT: &str = "Let the person enter it in an input, and use that as the value.";
+    for query in &database.queries {
+        let texts = sql_parts(database.engine, &query.sql).unwrap_or_default();
+        let exposed = texts
+            .iter()
+            .any(|part| matches!(part, SqlPart::Text(text) if sql_has_secret(text)));
+        if exposed {
+            add(format!("The query “{}”", query.name), AS_INPUT);
+        }
+        for one in &query.parameters {
+            if value_has_secret(&one.name, &one.value) {
+                add(format!("“{}” in “{}”", one.name, query.name), AS_INPUT);
+            }
+        }
+    }
+}
+
+fn sql_has_secret(sql: &str) -> bool {
+    sql.split(['\'', '"', '(', ')', ',', '=']).any(looks_secret)
 }
 
 /// Whether something with this name usually holds a secret: `X-Api-Key`,
@@ -677,7 +864,7 @@ fn holds_literal(template: &str) -> bool {
 }
 
 /// The way well-known services write their keys.
-fn looks_secret(text: &str) -> bool {
+pub(crate) fn looks_secret(text: &str) -> bool {
     const STARTS: &[&str] = &[
         "sk_live_",
         "sk_test_",
@@ -734,6 +921,20 @@ pub(crate) fn value_has_secret(name: &str, value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creating_and_updating_send_the_record() {
+        let sent = |purpose, method| Operation::new("a", purpose, method, "/a").sent_body();
+        let record = Value::formula("input");
+        assert_eq!(sent(Purpose::Create, Method::Post), record);
+        assert_eq!(sent(Purpose::Update, Method::Patch), record);
+        assert_eq!(sent(Purpose::Delete, Method::Delete), Value::Empty);
+        assert_eq!(sent(Purpose::Other, Method::Post), Value::Empty);
+        // A request that only gets something has no body.
+        assert_eq!(sent(Purpose::Create, Method::Get), Value::Empty);
+        let own = Operation::new("a", Purpose::Create, Method::Post, "/a").body("text");
+        assert_eq!(own.sent_body(), Value::from("text"));
+    }
 
     #[test]
     fn origins() {

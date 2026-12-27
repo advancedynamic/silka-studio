@@ -48,6 +48,8 @@ pub struct Request {
 pub enum Pick {
     Folder,
     Image,
+    /// A file with one of these endings, and what to call them.
+    File(&'static str, &'static [&'static str]),
 }
 
 /// What to do after the open project is out of the way.
@@ -106,24 +108,7 @@ fn read_recovery(file: &Path) -> Option<Recovery> {
 
 /// The files of the project itself, as they are; pictures are not looked at.
 fn read_project_files(folder: &Path) -> Files {
-    let mut files = Files::new();
-    let mut add = |name: String| {
-        if let Ok(bytes) = fs::read(folder.join(&name)) {
-            files.insert(name, bytes);
-        }
-    };
-    add(store::PROJECT_FILE.into());
-    for entry in fs::read_dir(folder.join("pages"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".json") && !name.starts_with('.') {
-            add(format!("pages/{name}"));
-        }
-    }
-    files
+    store::read_documents(folder)
 }
 
 /// A folder name for a project: what was typed, without the characters some
@@ -433,6 +418,7 @@ impl Studio {
                 self.remove_recovery();
                 self.change_settings(|s| s.note(project.name, folder));
                 self.refresh();
+                self.history_may_be_old();
                 true
             }
             Err(error) => {
@@ -490,6 +476,7 @@ impl Studio {
     /// Looks whether the watch saw something. Called for every frame.
     pub(crate) fn poll_disk(&self) {
         self.poll_build();
+        self.poll_preview();
         let seen = self
             .disk
             .borrow()
@@ -529,8 +516,18 @@ impl Studio {
 
     /// Opens the files again as they are now on disk.
     pub(crate) fn reload(&self) {
+        if self.reload_quietly() {
+            self.say(
+                ToastTone::Info,
+                "Another program changed the project. The new version is open.",
+            );
+        }
+    }
+
+    /// The same without a word, after the Studio itself wrote the files.
+    pub(crate) fn reload_quietly(&self) -> bool {
         let Some(folder) = self.folder.peek() else {
-            return;
+            return false;
         };
         match store::load(&folder) {
             Ok(project) => {
@@ -543,17 +540,17 @@ impl Studio {
                     self.refresh();
                 }
                 self.forget_missing();
-                self.say(
-                    ToastTone::Info,
-                    "Another program changed the project. The new version is open.",
-                );
+                true
             }
             // Often a program that is still writing; the next change or the
             // next save looks again.
-            Err(error) => self.say(
-                ToastTone::Warning,
-                format!("Another program changed the project, but it cannot be read: {error}"),
-            ),
+            Err(error) => {
+                self.say(
+                    ToastTone::Warning,
+                    format!("Another program changed the project, but it cannot be read: {error}"),
+                );
+                false
+            }
         }
     }
 
@@ -612,7 +609,7 @@ impl Studio {
         let (written, studio, session) = (file.clone(), self.clone(), self.session.get());
         tasks.spawn_blocking(
             move |_| {
-                fs::create_dir_all(file.parent().unwrap_or(&file))?;
+                store::private_folder(file.parent().unwrap_or(&file))?;
                 let bytes = serde_json::to_vec(&recovery)?;
                 store::write_atomic(&file, &bytes)
                     .map_err(|error| std::io::Error::other(error.to_string()))

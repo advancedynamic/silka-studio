@@ -46,6 +46,11 @@ pub trait Scope {
     fn currency(&self) -> String {
         "$".into()
     }
+
+    /// The code of the language `FORMAT` writes numbers and dates in.
+    fn language(&self) -> String {
+        crate::language::USUAL.into()
+    }
 }
 
 /// A scope with one name replaced, used for `item`.
@@ -81,6 +86,9 @@ impl Scope for With<'_> {
     }
     fn currency(&self) -> String {
         self.outer.currency()
+    }
+    fn language(&self) -> String {
+        self.outer.language()
     }
 }
 
@@ -365,7 +373,7 @@ impl Fixed {
 }
 
 /// Whether a formula depends on the row it is worked out for.
-fn uses_item(expr: &Expr) -> bool {
+pub fn uses_item(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Name(name) => name == "item",
         ExprKind::Call {
@@ -906,25 +914,26 @@ impl<'a> Eval<'a> {
             Some(arg) => self.text(arg, steps)?,
             None => self.scope.currency(),
         };
-        if let Some(text) =
-            to_number(&value).and_then(|number| format::number(number, &style, &currency))
+        let language = self.scope.language();
+        if let Some(text) = to_number(&value)
+            .and_then(|number| format::number(number, &style, &currency, &language))
         {
             return Ok(Value::Text(text));
         }
         if let Some((time, _)) = self.date(&value) {
-            if let Some(text) = format::date(time, &style) {
+            if let Some(text) = format::date(time, &style, &language) {
                 return Ok(Value::Text(text));
             }
         }
         // Say which of the two is wrong.
-        if format::number(1.0, &style, "").is_some() {
+        if format::number(1.0, &style, "", &language).is_some() {
             return Err(problem(
                 &args[0],
                 format!("{} is not a number.", shown(&value)),
             ));
         }
         let some_day = chrono::NaiveDateTime::default();
-        if format::date(some_day, &style).is_some() {
+        if format::date(some_day, &style, &language).is_some() {
             return Err(problem(
                 &args[0],
                 format!("{} is not a date such as 2026-12-31.", shown(&value)),

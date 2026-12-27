@@ -15,7 +15,9 @@ use studio_model::{Align, Size, Value};
 
 use super::look::{button_variant_of, icon_named, label_text};
 use super::overlays::Popup;
-use super::{is_enabled, node, number_of, text_of, texts_of, visible_children, with_watchers};
+use super::{
+    is_enabled, node, number_of, shown_texts, text_of, texts_of, visible_children, with_watchers,
+};
 use crate::parts::Part;
 use crate::session::{put, Place, Session};
 
@@ -185,7 +187,7 @@ pub(super) fn menu_view(session: &Session, part: &Rc<Part>, place: &Place) -> Vi
 
 fn menu_of(session: &Session, part: &Rc<Part>, place: &Place, state: Signal<MenuState>) -> Menu {
     let items = texts_of(session, part, place, "items");
-    let entries: Vec<_> = items
+    let entries: Vec<_> = shown_texts(session, &items)
         .iter()
         .enumerate()
         .map(|(index, label)| menu_item(index.to_string(), label))
@@ -221,11 +223,12 @@ pub(super) fn breadcrumb_view(session: &Session, part: &Rc<Part>, place: &Place)
         return label_text("", FontToken::Body, ColorToken::SecondaryLabel);
     }
     let (s, p, at) = (session.clone(), part.clone(), place.clone());
-    let trail = breadcrumb(items.iter().map(crumb)).on_select(move |index| {
-        if let Some(chosen) = items.get(index) {
-            choose(&s, &p, &at, chosen);
-        }
-    });
+    let trail =
+        breadcrumb(shown_texts(session, &items).iter().map(crumb)).on_select(move |index| {
+            if let Some(chosen) = items.get(index) {
+                choose(&s, &p, &at, chosen);
+            }
+        });
     low(trail)
 }
 

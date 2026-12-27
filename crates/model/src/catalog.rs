@@ -412,6 +412,40 @@ impl Column {
     }
 }
 
+/// The rows of a chart with those of the same name put together: `name` is the
+/// field with the name, and `numbers` are the fields to add up. The names stay
+/// in the order they are first found in.
+///
+/// Rows whose fields are inside other fields stay as they are.
+pub fn add_up(rows: Vec<Value>, name: &str, numbers: &[&str]) -> Vec<Value> {
+    if name.contains('.') || numbers.iter().any(|field| field.contains('.')) {
+        return rows;
+    }
+    let number = |row: &Record, field: &str| match row.get(field) {
+        Some(Value::Number(number)) => Some(*number),
+        Some(Value::Text(text)) => text.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        _ => None,
+    };
+    let mut places: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sums: Vec<Value> = Vec::new();
+    for row in rows {
+        let Value::Record(row) = row else { continue };
+        let key = row.get(name).map(Value::to_text).unwrap_or_default();
+        let place = *places.entry(key).or_insert(sums.len());
+        let Some(Value::Record(sum)) = sums.get_mut(place) else {
+            sums.push(Value::Record(row));
+            continue;
+        };
+        for field in numbers {
+            if let Some(more) = number(&row, field) {
+                let now = number(sum, field).unwrap_or(0.0);
+                sum.insert((*field).to_string(), Value::Number(now + more));
+            }
+        }
+    }
+    sums
+}
+
 /// One line, or one colour of bars, in a chart.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Series {
@@ -964,12 +998,16 @@ fn layout() -> Vec<ComponentSpec> {
                 grid.layout.gap = 4.0;
                 grid.children = ["Orders", "Revenue", "Customers", "Returns"]
                     .into_iter()
-                    .zip(["128", "$ 4,200", "56", "3"])
+                    .zip([128, 4200, 56, 3])
                     .map(|(label, value)| {
-                        wide(node(
+                        let mut stat = wide(node(
                             "stat",
                             [("label", label.into()), ("value", value.into())],
-                        ))
+                        ));
+                        if label == "Revenue" {
+                            stat.props.insert("format".into(), "currency".into());
+                        }
+                        stat
                     })
                     .collect();
                 grid
@@ -1228,7 +1266,7 @@ fn text() -> Vec<ComponentSpec> {
             align(),
             prop(
                 "max_lines",
-                "Most lines",
+                "Longest, in lines",
                 number(0.0, 100.0, 1.0),
                 0,
                 Look,
@@ -1411,7 +1449,7 @@ fn inputs() -> Vec<ComponentSpec> {
                 ),
                 prop(
                     "max_length",
-                    "Most characters",
+                    "Longest, in characters",
                     number(0.0, 100_000.0, 1.0),
                     0,
                     Rules,
@@ -1443,7 +1481,7 @@ fn inputs() -> Vec<ComponentSpec> {
                 ),
                 prop(
                     "max_length",
-                    "Most characters",
+                    "Longest, in characters",
                     number(0.0, 1_000_000.0, 1.0),
                     0,
                     Rules,
@@ -1945,6 +1983,7 @@ fn data() -> Vec<ComponentSpec> {
             source_prop(),
             category("The field below the chart, for example the month."),
             series(),
+            add_up_prop(),
             format(),
             legend(),
             prop(
@@ -1969,6 +2008,7 @@ fn data() -> Vec<ComponentSpec> {
             source_prop(),
             category("The field with the name of every bar."),
             series(),
+            add_up_prop(),
             format(),
             legend(),
             prop(
@@ -2005,6 +2045,7 @@ fn data() -> Vec<ComponentSpec> {
                 Data,
                 "The field with the size of every part.",
             ),
+            add_up_prop(),
             format(),
             legend(),
             prop(
@@ -2119,6 +2160,18 @@ fn data() -> Vec<ComponentSpec> {
             ),
         ]),
     ]
+}
+
+fn add_up_prop() -> PropSpec {
+    prop(
+        "add_up",
+        "Add up same names",
+        Editor::Switch,
+        false,
+        PropGroup::Data,
+        "Rows with the same name become one, with their numbers added up. For example all orders \
+         of one city.",
+    )
 }
 
 fn sales_chart(kind: &str) -> Node {
@@ -2499,6 +2552,24 @@ mod tests {
         number_field, checkbox, switch, radio, select, combo_box, slider, date_picker, \
         file_picker, table, list, line_chart, bar_chart, pie_chart, gauge, stat, progress, \
         spinner, alert, dialog, menu_button, breadcrumb, pagination";
+
+    #[test]
+    fn rows_of_the_same_name_are_added_up() {
+        let row = |state: &str, total: Value| {
+            Value::record([("state", state.into()), ("total", total), ("id", 1.into())])
+        };
+        let rows = vec![
+            row("Paid", 10.into()),
+            row("Open", 1.into()),
+            row("Paid", Value::text("2.5")),
+            row("Paid", Value::Empty),
+        ];
+        let sums = add_up(rows.clone(), "state", &["total"]);
+        assert_eq!(sums.len(), 2);
+        assert_eq!(sums[0].field("total"), Some(&Value::Number(12.5)));
+        assert_eq!(sums[0].field("state"), Some(&Value::text("Paid")));
+        assert_eq!(add_up(rows.clone(), "a.b", &["total"]), rows);
+    }
 
     #[test]
     fn every_kind_of_the_contract_is_there_once() {

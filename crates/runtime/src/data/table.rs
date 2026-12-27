@@ -303,7 +303,7 @@ impl Database {
             };
             let connection = match &self.folder {
                 Some(folder) => {
-                    std::fs::create_dir_all(folder).map_err(|error| failed(&error))?;
+                    studio_model::store::private_folder(folder).map_err(|error| failed(&error))?;
                     Connection::open(folder.join(FILE)).map_err(|error| failed(&error))?
                 }
                 None => Connection::open_in_memory().map_err(|error| failed(&error))?,

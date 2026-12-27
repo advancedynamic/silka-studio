@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use studio_model::pack::Pack;
-use studio_model::{check_folder, Severity};
+use studio_model::{check, check_folder, Severity};
 
 pub use error::BuildError;
 pub use mac::{mac_identities, MacSigning};
@@ -273,8 +273,11 @@ impl Build<'_> {
             PREPARED,
             format!("Making the application for {system}"),
         )?;
+        let pack = pack.without_examples()?;
         let app = app::App::new(&project, &pack, player, self.options.publisher.as_deref())?;
         let mut notes: Vec<String> = app.icon.note.clone().into_iter().collect();
+        let id = check::example_id(&project);
+        notes.extend(id.map(|warning| format!("{} {}", warning.message, warning.fix)));
         let made = match target {
             Target::MacArm64 | Target::MacX64 => self.mac(&app, outputs)?,
             Target::WindowsX64 | Target::WindowsArm64 => self.windows(&app, outputs)?,
@@ -480,10 +483,20 @@ mod tests {
         outputs: &[Output],
         out: &Path,
     ) -> Result<Built, BuildError> {
-        let work = WorkFolder::new().unwrap();
         let mut project = templates::form("My Shop");
         project.id = "com.mycompany.shop".into();
-        save(&project, &work.path().join("project")).unwrap();
+        build_project(&project, host, target, outputs, out)
+    }
+
+    fn build_project(
+        project: &studio_model::Project,
+        host: Host,
+        target: Target,
+        outputs: &[Output],
+        out: &Path,
+    ) -> Result<Built, BuildError> {
+        let work = WorkFolder::new().unwrap();
+        save(project, &work.path().join("project")).unwrap();
         let player = work.path().join("players").join(target.release_file());
         files::write(&player, &fake_player(target)).unwrap();
         let options = Options::default();
@@ -579,5 +592,73 @@ mod tests {
         assert!(windows(0) == windows(1));
         let mac = |_| mac::app_in_zip(&app(Target::MacX64)).unwrap();
         assert!(mac(0) == mac(1));
+    }
+
+    /// The examples can be real records somebody tried a service with. They are
+    /// only for designing, and anybody can take a finished application apart.
+    #[test]
+    fn example_rows_do_not_go_into_the_application() {
+        use studio_model::{Record, RestSource, SourceKind, Value};
+        let mut project = templates::dashboard("My Shop");
+        project.id = "com.mycompany.shop".into();
+        let mut service = studio_model::DataSource::new(
+            "customers",
+            SourceKind::Rest(RestSource {
+                base_url: "https://example.com".into(),
+                ..RestSource::default()
+            }),
+        );
+        let row = |mark: &str| Record::from([("name".to_string(), Value::text(mark))]);
+        service.sample_rows = vec![row("canary customer")];
+        project.sources.push(service);
+        project.sources.push(studio_model::DataSource::new(
+            "colours",
+            SourceKind::Sample(studio_model::SampleSource {
+                rows: vec![row("a real row")],
+                ..Default::default()
+            }),
+        ));
+        let work = WorkFolder::new().unwrap();
+        let output = [Output::WindowsExe];
+        let made = build_project(
+            &project,
+            WINDOWS_HOST,
+            Target::WindowsX64,
+            &output,
+            work.path(),
+        );
+        let pack = studio_model::pack::Pack::open(&made.unwrap().files[0]).unwrap();
+        let has = |mark: &str| {
+            let mut files = pack.files().values();
+            files.any(|bytes| String::from_utf8_lossy(bytes).contains(mark))
+        };
+        assert!(has("a real row") && !has("canary"));
+    }
+
+    #[test]
+    fn a_project_cannot_choose_an_id_or_version_that_is_more_than_that() {
+        let work = WorkFolder::new().unwrap();
+        for (id, version) in [
+            ("com.a.b'; touch x; '", "1.0.0"),
+            ("com.a.$(id)", "1.0.0"),
+            ("../../evil.b", "1.0.0"),
+            ("com.a.b\nDepends: evil", "1.0.0"),
+            ("com.mycompany.shop", "1.0.0'"),
+            ("com.mycompany.shop", "../1.0.0"),
+            ("com.mycompany.shop", "1.0.0\nX: y"),
+        ] {
+            let mut project = templates::form("My Shop");
+            (project.id, project.version) = (id.into(), version.into());
+            for target in [Target::MacX64, Target::WindowsX64, Target::LinuxX64] {
+                let output = &target.outputs()[..1];
+                let made = build_project(&project, WINDOWS_HOST, target, output, work.path());
+                let refused = matches!(
+                    made,
+                    Err(BuildError::Problems(_) | BuildError::NotOnThisSystem(_))
+                );
+                assert!(refused, "{id} {version}");
+            }
+        }
+        assert_eq!(fs::read_dir(work.path()).unwrap().count(), 0);
     }
 }

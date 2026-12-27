@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 
 use studio_model::formula::{eval, Expr, FormulaError};
+use studio_model::names::LANGUAGE;
 use studio_model::{Project, Scope, Value};
 
 use crate::parts::{Part, Prop};
@@ -79,7 +80,10 @@ impl<'a> Names<'a> {
         let source = session.source_on_screen(name)?;
         Some(match field {
             "rows" => Value::List(source.rows.with(|rows| rows.as_ref().clone())),
-            "count" => Value::Number(source.rows.with(|rows| rows.len()) as f64),
+            "count" => {
+                let here = source.rows.with(|rows| rows.len());
+                Value::Number(source.total.get().unwrap_or(here) as f64)
+            }
             "selected" => source.selected.get(),
             "loading" => Value::Bool(source.loading.get()),
             _ => Value::Text(source.error.get()),
@@ -126,6 +130,11 @@ impl Scope for Names<'_> {
             "user" => Some(session.0.user.get()),
             "result" => self.result.cloned(),
             "input" => self.input.cloned(),
+            LANGUAGE => {
+                let loaded = session.project();
+                let languages = &loaded.project.languages;
+                (!languages.others.is_empty()).then(|| Value::text(&languages.main))
+            }
             _ => None,
         }
     }
@@ -175,6 +184,10 @@ impl Scope for Names<'_> {
     fn currency(&self) -> String {
         self.session.project().project.currency.clone()
     }
+
+    fn language(&self) -> String {
+        self.session.project().project.languages.main.clone()
+    }
 }
 
 thread_local! {
@@ -216,9 +229,7 @@ impl Session {
         };
         let place = place.around(part);
         Some(match (part.kind.as_str(), field) {
-            ("table" | "list", "count") => {
-                Value::Number(self.shown_rows(part, &place).places.len() as f64)
-            }
+            ("table" | "list", "count") => Value::Number(self.count_of(part, &place) as f64),
             ("table" | "list", "selected") => {
                 if let Some(name) = self.source_name(part) {
                     return self.selected_of(&name);

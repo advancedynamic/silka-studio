@@ -14,3 +14,5 @@ workspace = true
 studio-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The same version and features as the runtime, so the two share one build.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }

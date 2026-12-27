@@ -19,6 +19,7 @@ use studio_model::{ColumnAlign, Value};
 use super::look::{badge_of, label_text, spinner};
 use super::navigation::low;
 use super::{in_line, node, number_of, text_of, truthy, visible_children, with_watchers};
+use crate::live::{Window, PART};
 use crate::parts::{Part, Prop, TableColumn};
 use crate::scope::Names;
 use crate::session::{put, Place, Session};
@@ -33,6 +34,8 @@ pub(crate) struct Rows {
     /// The data source, when it is one.
     pub source: Option<String>,
     pub key_field: String,
+    /// What people have to know about them, for example that some are missing.
+    pub notice: String,
 }
 
 impl Rows {
@@ -77,6 +80,7 @@ impl Session {
             problem: String::new(),
             source: self.source_name(part),
             key_field: "id".into(),
+            notice: String::new(),
         };
         if let Some(name) = rows.source.clone() {
             let loaded = self.project();
@@ -91,8 +95,27 @@ impl Session {
                 rows.all = source.rows.get();
                 rows.loading = source.loading.get();
                 rows.problem = source.error.get();
+                if source.cut.get() && !rows.all.is_empty() {
+                    let here = self.format(&Value::from(rows.all.len() as f64), "integer");
+                    rows.notice = match source.total.get() {
+                        Some(total) => format!(
+                            "Only the first {here} of {} rows are used here.",
+                            self.format(&Value::from(total as f64), "integer")
+                        ),
+                        None => format!("Only the first {here} rows are used here."),
+                    };
+                }
             }
             return rows;
+        }
+        if let Some(Prop::Fixed(Value::Text(name))) = part.prop("source") {
+            if !name.trim().is_empty() {
+                rows.problem = format!(
+                    "There is no data source “{}” any more. Choose another one for this.",
+                    name.trim()
+                );
+                return rows;
+            }
         }
         rows.all = match self.try_prop(part, place, "source") {
             Ok(Value::List(items)) => Rc::new(items),
@@ -170,7 +193,7 @@ pub(super) fn empty_box(
                 constrained(
                     BoxConstraints::new(0.0, f32::INFINITY, height, height),
                     button_variant("Try again", ButtonVariant::Secondary)
-                        .on_press(move || session.load(&name, |_| {})),
+                        .on_press(move || session.refresh(&name, |_| {})),
                 )
                 .into(),
             );
@@ -277,11 +300,20 @@ pub(super) fn table_view(session: &Session, part: &Rc<Part>, place: &Place) -> V
     let t = active_theme();
     let state = use_table_state();
     let page = use_signal(|| 1_usize);
-    let mut rows = session.shown_rows(part, place);
+    let asked = use_signal(|| (String::new(), None));
+    // Only one part of a long list at a time.
+    let size = number_of(session, part, place, "page_size").unwrap_or(0.0);
+    let size = size.max(0.0) as usize;
+    let live = live_table(session, part, place, state.sort(), page, size);
+    let from_server = live.is_some();
+    let (mut rows, server_pages) = live.unwrap_or_else(|| {
+        let rows = session.shown_rows(part, place);
+        (rows, (1, 1))
+    });
     let columns = Rc::new(columns_of(part, &rows, session));
 
     // A click on a title sorts, until the next one.
-    if let Some(sort) = state.sort() {
+    if let Some(sort) = state.sort().filter(|_| !from_server) {
         if let Some((_, column)) = columns.get(sort.column) {
             let values: Vec<Value> = rows
                 .all
@@ -296,16 +328,24 @@ pub(super) fn table_view(session: &Session, part: &Rc<Part>, place: &Place) -> V
         }
     }
 
-    // Only one part of a long list at a time.
-    let size = number_of(session, part, place, "page_size").unwrap_or(0.0);
-    let size = size.max(0.0) as usize;
-    let pages = if size == 0 {
+    let pages = if from_server {
+        server_pages.1
+    } else if size == 0 {
         1
     } else {
         rows.places.len().div_ceil(size).max(1)
     };
+    let question = (
+        text_of(session, part, place, "search"),
+        state.sort().map(|sort| (sort.column, sort.direction)),
+    );
+    if !from_server && asked.peek_with(|old| *old != question) {
+        // Other rows are looked at from the start.
+        asked.set(question);
+        put(page, 1);
+    }
     let current = page.get().clamp(1, pages);
-    if size > 0 {
+    if size > 0 && !from_server {
         let first = (current - 1) * size;
         rows.places = rows.places.iter().skip(first).take(size).copied().collect();
     }
@@ -325,7 +365,9 @@ pub(super) fn table_view(session: &Session, part: &Rc<Part>, place: &Place) -> V
     let heads = columns
         .iter()
         .map(|(title, column)| {
-            let head = col(title.clone()).sortable(true).min_width(60.0);
+            // A server cannot sort by what is worked out here.
+            let sortable = !from_server || server_field(column).is_some();
+            let head = col(title.clone()).sortable(sortable).min_width(60.0);
             let head = match column.column.width {
                 Some(width) => head.fixed(width.max(24.0) as f32),
                 None => head.flex(1.0),
@@ -412,8 +454,9 @@ pub(super) fn table_view(session: &Session, part: &Rc<Part>, place: &Place) -> V
         .empty(empty)
         .on_select(select)
         .on_activate(open);
+    let view = noticed(view.into(), &rows.notice);
     if pages < 2 {
-        return view.into();
+        return view;
     }
     column([
         View::from(item(view).grow(1.0).basis(0.0).shrink(1.0)),
@@ -428,10 +471,70 @@ pub(super) fn table_view(session: &Session, part: &Rc<Part>, place: &Place) -> V
     .into()
 }
 
+/// The field a server can sort a column by.
+fn server_field(column: &TableColumn) -> Option<String> {
+    let field = column.column.field.trim();
+    (column.value.is_none() && !field.is_empty() && !field.contains(['.', '[']))
+        .then(|| field.into())
+}
+
+/// The part of a table on the screen as its database works it out, with the
+/// page and how many there are. `None` when the rows are worked out here.
+fn live_table(
+    session: &Session,
+    part: &Part,
+    place: &Place,
+    sort: Option<silka::widgets::table::SortBy>,
+    page: Signal<usize>,
+    size: usize,
+) -> Option<(Rows, (usize, usize))> {
+    let name = session.source_name(part)?;
+    let size = if size == 0 { PART } else { size.min(1000) };
+    let sort = sort.and_then(|sort| {
+        let columns = columns_of(part, &session.head_of(part, place, &name), session);
+        let field = server_field(&columns.get(sort.column)?.1)?;
+        Some((field, sort.direction == SortDirection::Descending))
+    });
+    let total = session.live_total(part, place);
+    let pages = |total: Option<usize>| total.map_or(usize::MAX, |all| all.div_ceil(size).max(1));
+    let current = page.get().clamp(1, pages(total));
+    let window = Window {
+        sort,
+        first: (current - 1) * size,
+        size,
+    };
+    let (rows, live, first) = session.live_rows(part, place, Some(window))?;
+    let current = first / size + 1;
+    put(page, current);
+    let last = match live.total.get() {
+        Some(_) => pages(live.total.get()),
+        // Without a number there is at least the next one.
+        None => current + usize::from(live.more.get()),
+    };
+    Some((rows, (current, last)))
+}
+
+/// A table or list with a line of text below it.
+pub(super) fn noticed(view: View, notice: &str) -> View {
+    if notice.is_empty() {
+        return view;
+    }
+    column([
+        View::from(item(view).grow(1.0).basis(0.0).shrink(1.0)),
+        label_text(notice, FontToken::Footnote, ColorToken::SecondaryLabel),
+    ])
+    .cross(CrossAlign::Stretch)
+    .spacing(active_theme().space(1.0))
+    .into()
+}
+
 // -- lists ------------------------------------------------------------------
 
 /// The rows the height of a list row is measured with.
 const PROBES: usize = 6;
+
+/// The rows of a database a list shows. It has no pages.
+const LIST_ROWS: usize = 1000;
 
 /// What a row on the canvas can show at most.
 const EXAMPLES: usize = 6;
@@ -440,7 +543,24 @@ pub(super) fn list_view(session: &Session, part: &Rc<Part>, place: &Place) -> Vi
     let t = active_theme();
     let state = use_list_state();
     let height = use_signal(|| t.control_of(ControlToken::Row));
-    let rows = Rc::new(session.shown_rows(part, place));
+    let window = Window {
+        sort: None,
+        first: 0,
+        size: LIST_ROWS,
+    };
+    let rows = match session.live_rows(part, place, Some(window)) {
+        Some((mut rows, live, _)) => {
+            if live.more.get() {
+                rows.notice = format!(
+                    "Only the first {} rows are shown. Search to find the others.",
+                    session.format(&Value::from(rows.all.len() as f64), "integer")
+                );
+            }
+            rows
+        }
+        None => session.shown_rows(part, place),
+    };
+    let rows = Rc::new(rows);
     let selected = session.selection(part, place, &rows);
     if let Some(selected) = selected {
         let at = rows.find(&selected.get());
@@ -528,7 +648,7 @@ pub(super) fn list_view(session: &Session, part: &Rc<Part>, place: &Place) -> Vi
             component(format!("probe {at}"), move |_| row_view(at))
         })
         .collect();
-    measured_rows(view.into(), probes, height)
+    noticed(measured_rows(view.into(), probes, height), &rows.notice)
 }
 
 fn framed_list(content: impl Into<View>) -> View {

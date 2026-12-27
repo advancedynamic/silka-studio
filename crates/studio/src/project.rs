@@ -2,7 +2,7 @@
 
 use silka::core::view::{pad, tagged};
 use silka::prelude::*;
-use silka::widgets::menu::item;
+use silka::widgets::menu::{item, separator};
 use studio_model::document::{Appearance as Look, Navigation, Preset as Style, Project};
 use studio_model::editor::{Edit, ProjectSettings};
 use studio_model::style;
@@ -142,6 +142,7 @@ pub fn settings(cx: &BuildCtx) -> View {
                 ),
             ),
             named("Icon", icon),
+            named("Publisher", publisher(&studio)),
             named(
                 "Currency",
                 words(
@@ -293,8 +294,164 @@ pub fn settings(cx: &BuildCtx) -> View {
             ),
         ],
     );
-    let form = scroll_view(stretched([general, window, theme, navigation])).focusable(false);
+    let form = scroll_view(stretched([
+        general,
+        window,
+        theme,
+        navigation,
+        component("roles", roles),
+    ]))
+    .focusable(false);
     sized(WIDTH, 440.0, form)
+}
+
+/// Who makes the application. Kept on this computer, next to the choices for
+/// building, because the project itself has no place for it.
+fn publisher(studio: &Studio) -> View {
+    let folder = studio.folder.get().unwrap_or_default();
+    let (of, typed) = studio.build.publisher.get();
+    let shown = if of == folder {
+        typed
+    } else {
+        studio.project_choices().publisher
+    };
+    let s = studio.clone();
+    stretched([
+        input(shown, "Publisher")
+            .placeholder("Your name or your company")
+            .on_change(move |text| {
+                let mut choices = s.project_choices();
+                choices.publisher = text.to_string();
+                s.keep_choices(&choices);
+                s.build.publisher.set((folder.clone(), text.to_string()));
+            })
+            .into(),
+        pad(
+            edges(2.0, 0.0, 3.0, 1.0),
+            small("Shown by Windows and Linux as the maker. Remembered on this computer."),
+        )
+        .into(),
+    ])
+}
+
+/// Which role may open which page.
+fn roles(cx: &BuildCtx) -> View {
+    let studio: Studio = cx.expect_env();
+    let typed = studio.build.new_role;
+    let pages = studio.read(|p| p.pages.clone()).unwrap_or_default();
+    let signs_in = studio.read(|p| p.sign_in.is_some()).unwrap_or_default();
+    let mut known: Vec<String> = pages.iter().flat_map(|p| p.roles.clone()).collect();
+    let folder = studio.folder.get().unwrap_or_default();
+    let (of, waiting) = studio.build.new_roles.get();
+    if of == folder {
+        known.extend(waiting);
+    }
+    known.sort();
+    known.dedup();
+
+    let mut rows = vec![small(if signs_in {
+        "The service people sign in to says which roles somebody has. The names here have to be \
+         the same as there, also in capitals."
+    } else {
+        "This needs signing in, which is set up under “Data”. Until then every page has to be \
+         open to everybody."
+    })
+    .into()];
+    let (s, add) = (studio.clone(), studio.clone());
+    let new = typed.get();
+    let role = new.trim().to_string();
+    let fresh = !role.is_empty() && !known.contains(&role);
+    let put = std::rc::Rc::new(move || {
+        let role = typed.peek().trim().to_string();
+        if !role.is_empty() {
+            add.build.new_roles.update(|(of, all)| {
+                if *of != folder {
+                    of.clone_from(&folder);
+                    all.clear();
+                }
+                if !all.contains(&role) {
+                    all.push(role);
+                }
+            });
+            typed.set(String::new());
+        }
+    });
+    let enter = put.clone();
+    rows.push(named(
+        "New role",
+        row([
+            View::from(expanded(
+                input(new, "New role")
+                    .placeholder("Such as manager")
+                    .on_change(move |text| typed.set(text.to_string()))
+                    .on_submit(move |_| enter()),
+            )),
+            push("Add", fresh).on_press(move |_| put()).into(),
+        ])
+        .spacing(6.0)
+        .cross(CrossAlign::Center),
+    ));
+    rows.extend(pages.iter().map(|page| {
+        let shown = match (&page.roles[..], page.needs_sign_in) {
+            ([], false) => "Everybody".to_string(),
+            ([], true) => "Everybody who signed in".into(),
+            (roles, _) => roles.join(", "),
+        };
+        let (own, all) = (page.clone(), known.clone());
+        let (s, id) = (s.clone(), page.id.clone());
+        let label = format!("Who may open {}", page.name);
+        View::from(
+            column([named(
+                &page.name,
+                popup_button(
+                    &studio,
+                    &label,
+                    body(&shown),
+                    &shown,
+                    move || {
+                        let nobody = own.roles.is_empty();
+                        let mut items = vec![
+                            item("everybody", "Everybody")
+                                .radio(nobody && !own.needs_sign_in)
+                                .into(),
+                            item("signed in", "Everybody who signed in")
+                                .radio(nobody && own.needs_sign_in)
+                                .into(),
+                        ];
+                        if !all.is_empty() {
+                            items.push(separator());
+                        }
+                        items.extend(all.iter().map(|role| {
+                            item(format!("+{role}"), role.as_str())
+                                .checkbox(own.roles.contains(role))
+                                .into()
+                        }));
+                        items
+                    },
+                    move |choice| {
+                        let choice = choice.to_string();
+                        s.change_page(&id, |page| match choice.strip_prefix('+') {
+                            Some(role) => {
+                                let had = page.roles.len();
+                                page.roles.retain(|own| own != role);
+                                if page.roles.len() == had {
+                                    page.roles.push(role.into());
+                                }
+                                page.needs_sign_in = true;
+                            }
+                            None => {
+                                page.roles.clear();
+                                page.needs_sign_in = choice == "signed in";
+                            }
+                        });
+                    },
+                ),
+            )])
+            .cross(CrossAlign::Stretch)
+            .key(page.id.as_str()),
+        )
+    }));
+    section(&studio, "Roles", rows)
 }
 
 fn accent(studio: &Studio, value: Option<&str>) -> View {

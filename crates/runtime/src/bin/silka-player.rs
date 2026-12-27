@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use studio_runtime::project::{find, LoadError};
-use studio_runtime::{message_app, player_view, player_with, self_test, Services};
+use studio_runtime::watch::LOG;
+use studio_runtime::{message_app, player_on, player_view, remote, self_test, Services};
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
@@ -31,11 +32,43 @@ fn main() -> ExitCode {
         .iter()
         .find(|argument| !argument.to_string_lossy().starts_with('-'))
         .map(PathBuf::from);
+    let page = arguments
+        .iter()
+        .find_map(|argument| argument.to_str()?.strip_prefix("--page="));
     let executable = std::env::current_exe().ok();
-    let window = match find(path.as_deref(), executable.as_deref()) {
+    let found = find(path.as_deref(), executable.as_deref());
+    if arguments.iter().any(|argument| argument == "--headless") {
+        let fine = match found {
+            Ok(project) => remote::headless(project, page),
+            Err(why) => {
+                eprintln!("{why}");
+                false
+            }
+        };
+        return if fine {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    let watched = std::env::var_os(LOG).is_some();
+    let window = match found {
         Ok(project) => {
-            let id = data_id(&project.project.id, path.as_deref());
-            player_with(project, Services::system(&id))
+            // Only the Studio starts it with a folder.
+            let mut services = if path.as_deref().is_some_and(Path::is_dir) {
+                Services::preview(&project.project.id)
+            } else {
+                Services::system(&project.project.id)
+            };
+            if watched {
+                services.watch = Some(remote::told());
+            }
+            let app = player_on(project, services, page);
+            if watched {
+                remote::follow(app, path.filter(|path| path.is_dir()))
+            } else {
+                app
+            }
         }
         Err(LoadError::None) => message_app("No application yet", LoadError::None.to_string()),
         Err(LoadError::Damaged(why)) => message_app("The application cannot be opened", why),
@@ -46,15 +79,5 @@ fn main() -> ExitCode {
             eprintln!("The window cannot be opened: {error}");
             ExitCode::FAILURE
         }
-    }
-}
-
-/// A project folder is a preview. It has data of its own, so that trying
-/// something out never changes the data of the finished application.
-fn data_id(id: &str, path: Option<&Path>) -> String {
-    if path.is_some_and(Path::is_dir) {
-        format!("{id}.preview")
-    } else {
-        id.into()
     }
 }

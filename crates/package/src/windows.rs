@@ -181,8 +181,8 @@ pub fn single_file(
     match Pack::open(&path) {
         Ok(_) => Ok(exe),
         Err(error) => Err(BuildError::Tool {
-            message: "One program file cannot be signed yet. Choose “Folder in a .zip” to get a \
-                      signed application."
+            message: "The program for signing changed the file in a way that hides your project \
+                      in it. Choose “Folder in a .zip” to get a signed application."
                 .into(),
             details: error.to_string(),
         }),
@@ -437,6 +437,45 @@ mod tests {
         let error = zip(&app, &app.player, Some(&signing), &Cancel::default()).unwrap_err();
         assert!(error.to_string().contains("password"));
         assert!(!format!("{error:?}").contains("secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_signed_file_still_has_the_project() {
+        let app = app(Target::WindowsX64);
+        let plain = program(&app).unwrap();
+        let cancel = Cancel::default();
+        // What a signing program does: the signature goes to the end, and the
+        // header says where it is.
+        let mut signed = single_file(&app, &plain, None, &cancel).unwrap();
+        let signature = [7_u8; 1000];
+        let start = u32::from_le_bytes(signed[0x3C..0x40].try_into().unwrap()) as usize;
+        let entry = start + 24 + 112 + 4 * 8;
+        let end = signed.len() as u32;
+        signed[entry..entry + 4].copy_from_slice(&end.to_le_bytes());
+        signed[entry + 4..entry + 8].copy_from_slice(&(signature.len() as u32).to_le_bytes());
+        signed.extend(signature);
+        let work = WorkFolder::new().unwrap();
+        let ready = work.path().join("ready.exe");
+        files::write(&ready, &signed).unwrap();
+        let signing = |script: &str| WindowsSigning {
+            program: "/bin/sh".into(),
+            arguments: ["-c", script, &ready.to_string_lossy(), "{in}", "{out}"]
+                .map(String::from)
+                .to_vec(),
+        };
+        let copy = signing("cp \"$0\" \"$2\"");
+        let exe = single_file(&app, &plain, Some(&copy), &cancel).unwrap();
+        assert!(pe::is_signed(&exe));
+        let path = work.path().join("a.exe");
+        files::write(&path, &exe).unwrap();
+        assert_eq!(Pack::open(&path).unwrap().to_bytes().unwrap(), app.pack);
+        // Something between the project and the signature is no good.
+        signed.splice(end as usize..end as usize, [0; 8]);
+        signed[entry..entry + 4].copy_from_slice(&(end + 8).to_le_bytes());
+        files::write(&ready, &signed).unwrap();
+        let error = single_file(&app, &plain, Some(&copy), &cancel).unwrap_err();
+        assert!(error.to_string().contains("Folder in a .zip"));
     }
 
     #[cfg(unix)]

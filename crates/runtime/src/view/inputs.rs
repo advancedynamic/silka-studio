@@ -16,7 +16,7 @@ use studio_model::{Size, Value};
 
 use super::look::{button_variant_of, icon_named, label_text};
 use super::overlays::Popup;
-use super::{is_enabled, number_of, text_of, texts_of, truthy};
+use super::{is_enabled, number_of, shown_texts, text_of, texts_of, truthy};
 use crate::parts::Part;
 use crate::session::{put, Busy, InputState, Place, Session};
 
@@ -312,7 +312,7 @@ fn radio_buttons(input: &Input<'_>) -> View {
     let options = texts_of(input.session, input.part, input.place, "options");
     let value = input.value().to_text();
     let enter = input.enter();
-    let group = radio_group(options.clone())
+    let group = radio_group(shown_texts(input.session, &options))
         .label(&input.label)
         .selected(options.iter().position(|option| *option == value))
         .disabled(!input.enabled)
@@ -373,7 +373,7 @@ fn choice_of(
         text if text.is_empty() => "Choose".into(),
         text => text,
     };
-    let choice = select(options.clone())
+    let choice = select(shown_texts(session, &options))
         .label(text_of(session, part, place, "label"))
         .placeholder(placeholder)
         .disabled(!is_enabled(session, part, place))
@@ -423,46 +423,43 @@ fn combo_of(
     state: Signal<MenuState>,
 ) -> ComboBox {
     let options = texts_of(session, part, place, "options");
+    let labels = shown_texts(session, &options);
     let value = session.value_of(part, place).to_text();
     let others = truthy(session, part, place, "allow_other");
     let typed = typing.and_then(|state| state.typed.get());
     let shown = typed
-        .filter(|typed| value.is_empty() || value.eq_ignore_ascii_case(typed))
-        .unwrap_or_else(|| value.clone());
+        .filter(|typed| value.is_empty() || value == value_for(typed, &options, &labels))
+        .unwrap_or_else(|| session.project().project.shown(&value).to_string());
     let wanted = shown.trim().to_lowercase();
-    let is_whole = options.iter().any(|option| option.to_lowercase() == wanted);
-    let found: Vec<String> = options
+    let is_whole = labels.iter().any(|option| option.to_lowercase() == wanted);
+    let found: Vec<String> = labels
         .iter()
         // Somebody who opens the list again wants to see the others, too.
         .filter(|option| is_whole || option.to_lowercase().contains(&wanted))
         .take(SUGGESTIONS)
         .cloned()
         .collect();
+    let pick = {
+        let (session, part, place) = (session.clone(), part.clone(), place.clone());
+        let (options, labels) = (options.clone(), labels.clone());
+        move |_: usize, option: &str| {
+            if let Some(state) = typing {
+                put(state.typed, None);
+            }
+            let value = value_for(option, &options, &labels);
+            session.enter(&part, &place, Value::Text(value));
+        }
+    };
     let change = {
         let (session, part, place) = (session.clone(), part.clone(), place.clone());
         move |text: &str| {
             if let Some(state) = typing {
                 put(state.typed, Some(text.to_string()));
             }
-            let text = text.trim();
-            let known = options
-                .iter()
-                .find(|option| option.to_lowercase() == text.to_lowercase());
-            let value = match known {
-                Some(option) => Value::text(option),
-                None if others => Value::text(text),
-                None => Value::text(""),
-            };
-            session.enter(&part, &place, value);
-        }
-    };
-    let pick = {
-        let (session, part, place) = (session.clone(), part.clone(), place.clone());
-        move |_: usize, option: &str| {
-            if let Some(state) = typing {
-                put(state.typed, None);
-            }
-            session.enter(&part, &place, Value::text(option));
+            let value = value_for(text, &options, &labels);
+            let allowed = others || options.contains(&value);
+            let value = if allowed { value } else { String::new() };
+            session.enter(&part, &place, Value::Text(value));
         }
     };
     combo_box(shown)
@@ -474,6 +471,19 @@ fn combo_of(
         .bind(state)
         .on_change(change)
         .on_select(pick)
+}
+
+/// The option somebody means who typed what is shown for it, else the text.
+fn value_for(typed: &str, options: &[String], labels: &[String]) -> String {
+    let typed = typed.trim();
+    let wanted = typed.to_lowercase();
+    let is_it = |text: &String| text.to_lowercase() == wanted;
+    let at = labels
+        .iter()
+        .position(is_it)
+        .or_else(|| options.iter().position(is_it));
+    at.and_then(|at| options.get(at))
+        .map_or_else(|| typed.to_string(), String::clone)
 }
 
 fn day(text: &str) -> Option<Date> {

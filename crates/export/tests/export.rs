@@ -10,8 +10,8 @@ use build::{exported, files, options, Folder};
 use studio_export::{export, ExportError, ExportOptions};
 use studio_model::templates::{admin, blank, dashboard, form};
 use studio_model::{
-    DataSource, Method, Operation, Project, Purpose, QueryItem, RestSource, SourceKind, Value,
-    Variable, VariableKind,
+    BodyKind, DataSource, DatabaseEngine, DatabaseQuery, DatabaseSource, Method, Operation,
+    Project, Purpose, QueryItem, RestSource, SourceKind, Value, Variable, VariableKind,
 };
 
 fn projects() -> Vec<Project> {
@@ -204,6 +204,45 @@ fn no_secret_is_written() {
         "calls_with_secrets",
         SourceKind::Rest(calls),
     ));
+    let mut form = RestSource {
+        base_url: "https://api.example.com".into(),
+        ..RestSource::default()
+    };
+    form.operations.push(
+        Operation::new("send", Purpose::Other, Method::Post, "/a")
+            .body_kind(BodyKind::Form)
+            .body(Value::record([("password", "do-not-export-me")])),
+    );
+    project
+        .sources
+        .push(DataSource::new("a_form", SourceKind::Rest(form)));
+    let base = |table: &str| DatabaseSource {
+        table: table.into(),
+        ..DatabaseSource::new(DatabaseEngine::Postgres, "db.example.com", "shop", "ana")
+    };
+    let login = DatabaseSource {
+        host: "ana:do-not-export-me@db.example.com".into(),
+        database: format!("shop?password={secret}"),
+        password: secret.into(),
+        ..base("orders")
+    };
+    let queries = DatabaseSource {
+        password: "shop password".into(),
+        queries: vec![
+            DatabaseQuery::new("text", format!("SELECT * FROM a WHERE k = '{secret}'")),
+            DatabaseQuery::new("value", "SELECT * FROM a WHERE k = :api_key")
+                .parameter("api_key", "do-not-export-me"),
+            DatabaseQuery::new("formula", "DELETE FROM a WHERE k = :api_key")
+                .parameter("api_key", Value::formula(format!("\"{secret}\"")))
+                .changes_data(),
+        ],
+        ..base("")
+    };
+    for (name, base) in [("a_login", login), ("some_queries", queries)] {
+        project
+            .sources
+            .push(DataSource::new(name, SourceKind::Database(base)));
+    }
     let mut password = common::node("text_field", "hidden", &[("mode", "password".into())]);
     password
         .props
@@ -252,7 +291,16 @@ fn no_secret_is_written() {
         }
     }
     assert!(leaks.is_empty(), "{leaks:#?}");
-    for place in ["hidden", "shown", "sends", "api_key", "X-Secret-Token"] {
+    for place in [
+        "hidden",
+        "shown",
+        "sends",
+        "api_key",
+        "X-Secret-Token",
+        "a_form",
+        "a_login",
+        "some_queries",
+    ] {
         let told = report
             .todos
             .iter()
@@ -293,6 +341,7 @@ fn what_is_left_to_do_is_short() {
     let known = [
         "The header “X-Secret-Token” holds a secret. The exported application asks for it instead.",
         "The picture “assets/logo.png” is missing.",
+        "“Add up same names” is not exported: the chart shows every row by itself.",
         "“Direction” is a formula. The export uses “horizontal”.",
         "“Direction” is a formula. The export uses “vertical”.",
         "“Kind” is a formula. The export uses “text”.",
@@ -322,4 +371,97 @@ fn difficult_names_become_rust() {
             assert!(syn::parse_file(&text).is_ok(), "{path}\n{text}");
         }
     }
+}
+
+/// Every text of a project that people type goes into the code as a text or a
+/// comment and never as code: whoever runs the export would run it too.
+#[test]
+fn no_text_of_a_project_becomes_code() {
+    const EVIL: &str =
+        "x\nPWNED!();\r\nPWNED!();\r\u{2028}*/ \"# \\\" ')); PWNED!{} //! \u{202e}\0\u{7}";
+    fn spread(json: &mut serde_json::Value, count: &mut usize) {
+        match json {
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|i| spread(i, count)),
+            serde_json::Value::Object(fields) => {
+                for (key, value) in fields {
+                    let typed = ["name", "title", "text", "label", "placeholder", "message"];
+                    match value {
+                        serde_json::Value::String(text)
+                            if typed.contains(&key.as_str()) && !text.contains('{') =>
+                        {
+                            text.push_str(EVIL);
+                            *count += 1;
+                        }
+                        value => spread(value, count),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let plain = common::everything();
+    let mut project = plain.clone();
+    project.name.push_str(EVIL);
+    let mut count = 0;
+    for page in &mut project.pages {
+        // Without the root the page itself has only its name.
+        page.name.push_str(EVIL);
+        page.root.walk_mut(&mut |node| {
+            let mut json = serde_json::to_value(&node.props).unwrap();
+            spread(&mut json, &mut count);
+            node.props = serde_json::from_value(json).unwrap();
+            for value in node.props.values_mut() {
+                if let Value::Text(text) = value {
+                    if !text.contains(['{', '/']) && text.contains(' ') {
+                        text.push_str(EVIL);
+                        count += 1;
+                    }
+                }
+            }
+        });
+    }
+    for source in &mut project.sources {
+        for field in &mut source.fields {
+            field.title.push_str(EVIL);
+        }
+        if let SourceKind::Rest(rest) = &mut source.kind {
+            for operation in &mut rest.operations {
+                operation.name.push_str(EVIL);
+            }
+        }
+    }
+    assert!(count > 20, "{count}");
+    let folder = Folder::new("evil");
+    exported(&project, &folder, "out");
+    exported(&plain, &folder, "plain");
+    let made = files(&folder.join("out"));
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+    for (path, content) in &made {
+        if path.ends_with(".rs") {
+            let code: proc_macro2::TokenStream = text(content)
+                .parse()
+                .unwrap_or_else(|why| panic!("{path}: {why}"));
+            assert!(!has_word(code, "PWNED"), "{path}");
+        }
+    }
+    let before = files(&folder.join("plain"));
+    let sections = |files: &std::collections::BTreeMap<String, Vec<u8>>| -> Vec<String> {
+        let lines = text(&files["Cargo.toml"]);
+        lines
+            .lines()
+            .map(|line| line.split('=').next().unwrap().trim().to_string())
+            .collect()
+    };
+    assert_eq!(sections(&made), sections(&before));
+    // TOML writes such a letter in another way than Rust.
+    let cargo = text(&made["Cargo.toml"]);
+    assert!(!cargo.contains("\\u{") && !cargo.contains("\\0"));
+}
+
+fn has_word(code: proc_macro2::TokenStream, word: &str) -> bool {
+    code.into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Group(group) => has_word(group.stream(), word),
+        proc_macro2::TokenTree::Ident(ident) => ident == word,
+        _ => false,
+    })
 }

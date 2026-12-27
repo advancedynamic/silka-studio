@@ -2,7 +2,7 @@
 //! Studio put their own in place of these.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -11,6 +11,7 @@ use silka::platform::{file_dialog, share};
 use silka::FileChooser;
 
 use crate::data::Limits;
+use crate::watch::Watch;
 
 /// Keeps passwords and keys.
 pub trait SecretStore {
@@ -89,6 +90,48 @@ impl SecretStore for MemorySecrets {
     }
 }
 
+/// The secrets of a preview. What was entered in the Studio to try the data is
+/// used, so that nobody has to enter it again. What the preview itself keeps or
+/// forgets stays with the preview.
+struct PreviewSecrets<S> {
+    own: S,
+    of_studio: S,
+    forgotten: RefCell<HashSet<String>>,
+}
+
+impl<S> PreviewSecrets<S> {
+    fn new(own: S, of_studio: S) -> Self {
+        Self {
+            own,
+            of_studio,
+            forgotten: RefCell::default(),
+        }
+    }
+}
+
+impl<S: SecretStore> SecretStore for PreviewSecrets<S> {
+    fn read(&self, name: &str) -> Result<Option<String>, String> {
+        if let Some(own) = self.own.read(name)? {
+            return Ok(Some(own));
+        }
+        // Not who is signed in: that belongs to the finished application.
+        let entered = name.starts_with("secret ") || name.starts_with("user ");
+        if !entered || self.forgotten.borrow().contains(name) {
+            return Ok(None);
+        }
+        self.of_studio.read(name)
+    }
+
+    fn write(&self, name: &str, secret: &str) -> Result<(), String> {
+        self.own.write(name, secret)
+    }
+
+    fn forget(&self, name: &str) -> Result<(), String> {
+        self.forgotten.borrow_mut().insert(name.into());
+        self.own.forget(name)
+    }
+}
+
 /// The question for a file to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAsk {
@@ -143,6 +186,10 @@ pub struct Services {
     /// `None` uses the dialogs of the system.
     pub files: Option<Rc<dyn FileDialogs>>,
     pub limits: Limits,
+    /// What the computer is set to, such as `id-ID`; empty when it is unknown.
+    pub language: String,
+    /// Hears of everything that happens.
+    pub watch: Option<Watch>,
 }
 
 impl Services {
@@ -156,6 +203,21 @@ impl Services {
             }),
             files: None,
             limits: Limits::default(),
+            language: sys_locale::get_locale().unwrap_or_default(),
+            watch: None,
+        }
+    }
+
+    /// For a project that is tried out. It has data of its own, so that this
+    /// never changes the data of the finished application.
+    pub fn preview(project_id: &str) -> Self {
+        let own = format!("{project_id}.preview");
+        Self {
+            secrets: Rc::new(PreviewSecrets::new(
+                Keychain::new(own.as_str()),
+                Keychain::new(project_id),
+            )),
+            ..Self::system(&own)
         }
     }
 
@@ -167,6 +229,8 @@ impl Services {
             open_link: Rc::new(|_| Ok(())),
             files: None,
             limits: Limits::default(),
+            language: String::new(),
+            watch: None,
         }
     }
 }
@@ -267,6 +331,22 @@ pub(crate) fn name_of(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_uses_what_was_entered_in_the_studio() {
+        let (own, studio) = (MemorySecrets::default(), MemorySecrets::default());
+        studio.write("secret db password", "one").unwrap();
+        studio.write("signed in", "token").unwrap();
+        let both = PreviewSecrets::new(own, studio);
+        let read = |name: &str| both.read(name).unwrap();
+        assert_eq!(read("secret db password").as_deref(), Some("one"));
+        assert_eq!(read("signed in"), None);
+        both.forget("secret db password").unwrap();
+        assert_eq!(read("secret db password"), None, "it was refused");
+        both.write("secret db password", "two").unwrap();
+        assert_eq!(read("secret db password").as_deref(), Some("two"));
+        assert_eq!(both.of_studio.names().len(), 2, "the Studio keeps its own");
+    }
 
     #[test]
     fn names_from_a_project_stay_inside_their_folder() {

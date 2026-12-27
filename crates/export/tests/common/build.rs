@@ -18,7 +18,9 @@ impl Folder {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
         let name = format!("{name}-{}-{count}", std::process::id());
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        // Not in the target folder: cargo would take the project for a part of
+        // the workspace around it.
+        let path = std::env::temp_dir().join(format!("silka-export-{name}"));
         std::fs::create_dir_all(&path).expect("the folder is made");
         Self(path)
     }

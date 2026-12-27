@@ -12,11 +12,13 @@
 //!   `project`, `problems`: the parts of the window.
 //! - [`actions`], [`formula_field`], [`data`]: what the application does and
 //!   where its rows come from.
+//! - [`assistant`]: changes from a description in plain words.
 //! - [`preview`], [`build_dialog`], [`git`]: running, building and history.
 //! - `kit`, `area`, `rows`, `popup`, `icons`: the controls they are made of.
 
 pub mod actions;
 mod area;
+pub mod assistant;
 pub mod build_dialog;
 pub mod canvas;
 pub mod commands;
@@ -29,6 +31,7 @@ mod host;
 mod icons;
 mod inspector;
 mod kit;
+pub mod languages;
 mod layers;
 mod pages;
 mod palette;

@@ -137,6 +137,12 @@ pub enum Step {
     },
     /// Forgets the user and shows the sign-in page.
     SignOut,
+    /// Shows the application in another of its languages, and remembers it on
+    /// this computer. The value is the code of the language, such as `id`.
+    SetLanguage {
+        #[serde(default)]
+        language: Value,
+    },
 }
 
 fn ok() -> String {
@@ -333,7 +339,7 @@ impl Step {
             ),
             ("Load data again", Step::Refresh { source: empty() }),
             (
-                "Call a web service",
+                "Run a request or query",
                 Step::CallSource {
                     source: empty(),
                     operation: empty(),
@@ -362,6 +368,12 @@ impl Step {
                 },
             ),
             ("Sign out", Step::SignOut),
+            (
+                "Change the language",
+                Step::SetLanguage {
+                    language: Value::Empty,
+                },
+            ),
         ]
     }
 
@@ -375,7 +387,7 @@ impl Step {
             Step::Confirm { .. } => "Ask for confirmation",
             Step::If { .. } => "Only if",
             Step::Refresh { .. } => "Load data again",
-            Step::CallSource { .. } => "Call a web service",
+            Step::CallSource { .. } => "Run a request or query",
             Step::CreateRecord { .. } => "Add a record",
             Step::UpdateRecord { .. } => "Change a record",
             Step::DeleteRecord { .. } => "Delete a record",
@@ -388,6 +400,7 @@ impl Step {
             Step::SaveFile { .. } => "Save a file",
             Step::SignIn { .. } => "Sign in",
             Step::SignOut => "Sign out",
+            Step::SetLanguage { .. } => "Change the language",
         }
     }
 
@@ -477,6 +490,7 @@ impl Step {
             Step::OpenLink { url } => vec![url],
             Step::SaveFile { name, content, .. } => vec![name, content],
             Step::SignIn { input, stay } => input.values().chain([stay]).collect(),
+            Step::SetLanguage { language } => vec![language],
             _ => Vec::new(),
         }
     }
@@ -496,6 +510,7 @@ impl Step {
             Step::OpenLink { url } => vec![url],
             Step::SaveFile { name, content, .. } => vec![name, content],
             Step::SignIn { input, stay } => input.values_mut().chain([stay]).collect(),
+            Step::SetLanguage { language } => vec![language],
             _ => Vec::new(),
         }
     }
@@ -709,6 +724,13 @@ fn describe_step(step: &Step, project: &Project) -> String {
         Step::SaveFile { name, .. } => format!("Save the file {}", describe_value(name)),
         Step::SignIn { .. } => "Sign in".into(),
         Step::SignOut => "Sign out".into(),
+        Step::SetLanguage { language } => match language {
+            Value::Text(code) if !code.is_empty() => {
+                format!("Show it in {}", crate::language::language_title(code))
+            }
+            Value::Empty | Value::Text(_) => "Show it in (choose a language)".into(),
+            other => format!("Show it in the language {}", describe_value(other)),
+        },
     }
 }
 

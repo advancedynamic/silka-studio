@@ -21,6 +21,8 @@ impl Studio {
             (Some(page), None) => page,
             _ => match &place.spot {
                 Spot::Variable(name) | Spot::Source(name) => name.clone(),
+                Spot::Languages => "Languages".into(),
+                Spot::SignIn => "Signing in".into(),
                 _ => "Project".into(),
             },
         }
@@ -31,22 +33,26 @@ impl Studio {
         let place = &problem.place;
         self.go_to(place.page.as_ref(), place.node.as_ref());
         if place.node.is_some() {
-            if !self.settings.peek_with(|s| s.right) {
-                self.change_settings(|s| s.right = true);
-            }
             let tab = match place.spot {
                 Spot::Layout => RightTab::Layout,
                 Spot::Event(_) => RightTab::Actions,
                 _ => RightTab::Properties,
             };
-            self.right_tab.set_if_changed(tab);
+            self.open_right(tab);
             self.unfold_for(place);
         } else if place.page.is_some() {
             self.open_left(LeftTab::Pages);
         } else if matches!(place.spot, Spot::Variable(_) | Spot::Source(_)) {
             self.open_bottom(BottomTab::Data);
-        } else if place.spot == Spot::Whole {
-            self.run("file.settings");
+        } else {
+            match place.spot {
+                Spot::Whole => {
+                    self.run("file.settings");
+                }
+                Spot::Languages => self.ask_languages(),
+                Spot::SignIn => self.edit_sign_in(),
+                _ => {}
+            }
         }
     }
 
@@ -68,6 +74,7 @@ impl Studio {
     }
 }
 
+/// The problems of the project.
 pub fn problems(cx: &BuildCtx) -> View {
     let studio: Studio = cx.expect_env();
     let found = studio.found.get();

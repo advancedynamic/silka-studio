@@ -9,6 +9,10 @@ pub const RESERVED: &[&str] = &[
     "user", "item", "result", "input", "true", "false", "yes", "no", "empty",
 ];
 
+/// The name that gives the code of the language, unless something of the
+/// project has that name.
+pub const LANGUAGE: &str = "language";
+
 /// Whether a text can name a variable, a data source or a component: small
 /// letters, digits and `_`, starting with a letter, and not [`RESERVED`].
 /// Letters of any language are fine.
@@ -67,6 +71,24 @@ pub fn free_name(wanted: &str, taken: &dyn Fn(&str) -> bool) -> String {
         .unwrap_or(stem)
 }
 
+/// The word for one of them, as far as English goes: `categories` →
+/// `category`.
+pub(crate) fn singular(name: &str) -> String {
+    let ends = |end: &str| name.len() > end.len() + 1 && name.ends_with(end);
+    if ends("ies") {
+        format!("{}y", &name[..name.len() - 3])
+    } else if ["sses", "xes", "ches", "shes", "zes"]
+        .iter()
+        .any(|end| ends(end))
+    {
+        name[..name.len() - 2].to_string()
+    } else if ends("s") && !["ss", "us", "is", "news"].iter().any(|end| ends(end)) {
+        name[..name.len() - 1].to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 /// Where a name comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameKind {
@@ -79,8 +101,10 @@ pub enum NameKind {
     Item,
     /// The answer of the action before.
     Result,
-    /// What an action passed to an operation of a web service.
+    /// What an action passed to an operation of a web service, or to a query.
     Input,
+    /// The code of the language that is shown.
+    Language,
     Field,
 }
 
@@ -132,6 +156,7 @@ impl NameInfo {
             NameKind::Item => "The current row",
             NameKind::Result => "The answer of the action before",
             NameKind::Input => "What the action passed in",
+            NameKind::Language => "The language that is shown, such as en",
             NameKind::Field => "Field",
         };
         if self.title.is_empty() || self.title.to_lowercase() == self.name {
@@ -154,7 +179,7 @@ pub struct NamePlace<'a> {
     pub per_row: bool,
     /// The formula is in a list of actions.
     pub in_action: bool,
-    /// The formula is in a request of a web service.
+    /// The formula is in a request of a web service or a query of a database.
     pub in_request: bool,
 }
 
@@ -199,6 +224,9 @@ pub fn names_at(project: &Project, place: NamePlace<'_>) -> Vec<NameInfo> {
     }
     if project.sign_in.is_some() {
         names.push(user_info());
+    }
+    if !project.languages.others.is_empty() && !names.iter().any(|info| info.name == LANGUAGE) {
+        names.push(NameInfo::new(LANGUAGE, "", NameKind::Language));
     }
     if place.in_action {
         names.push(NameInfo::new("result", "", NameKind::Result).open());
@@ -282,6 +310,7 @@ fn source_info(source: &DataSource) -> NameInfo {
         SourceKind::Rest(_) => "Web service",
         SourceKind::Table(_) => "Table on this computer",
         SourceKind::Sample(_) => "Typed-in rows",
+        SourceKind::Database(_) => "Database",
     };
     NameInfo::new(&source.name, title, NameKind::Source).with(vec![
         rows("rows", "The list"),

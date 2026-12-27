@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value as Json;
 
 use crate::action::Action;
+use crate::language::{is_language_code, Languages};
 use crate::source::{DataSource, SignIn};
 pub use crate::value::{Formula, Record, Value};
 
@@ -53,6 +54,8 @@ pub struct Project {
     /// The sign that `FORMAT(x, "currency")` puts before an amount.
     #[serde(default = "dollar")]
     pub currency: String,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub languages: Languages,
     #[serde(default)]
     pub variables: Vec<Variable>,
     #[serde(default)]
@@ -94,6 +97,7 @@ impl Project {
             start_page: "home".into(),
             navigation: Navigation::default(),
             currency: dollar(),
+            languages: Languages::default(),
             variables: Vec::new(),
             sources: Vec::new(),
             sign_in: None,
@@ -708,6 +712,15 @@ pub(crate) fn validate_settings(project: &Project) -> Result<(), Broken> {
     ] {
         if !size.is_finite() || size < 0.0 {
             return broken("A window size is not a usable number.");
+        }
+    }
+    let codes = project.languages.codes();
+    for (at, code) in codes.iter().enumerate() {
+        if !is_language_code(code) {
+            return broken(format!("“{code}” is not the code of a language."));
+        }
+        if codes[..at].contains(code) {
+            return broken(format!("The language “{code}” is there twice."));
         }
     }
     for variable in &project.variables {

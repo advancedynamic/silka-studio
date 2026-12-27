@@ -90,7 +90,7 @@ fn fill(pack: &Pack, folder: &Path) -> Result<(), LoadError> {
     if pack.files().iter().all(same) {
         return Ok(());
     }
-    std::fs::create_dir_all(folder).map_err(|error| {
+    store::private_folder(folder).map_err(|error| {
         LoadError::Damaged(format!("The pictures cannot be unpacked: {error}."))
     })?;
     pack.unpack(folder).map_err(damaged)
@@ -112,9 +112,9 @@ fn damaged(error: PackError) -> LoadError {
     })
 }
 
-/// Finds the project of this program: the path given on the command line,
-/// `project.pack` in the bundle or next to the executable, or a pack at the
-/// end of the executable.
+/// Finds the project of this program: the path given on the command line, a
+/// pack at the end of the executable, or `project.pack` in the bundle or next
+/// to the executable.
 pub fn find(
     argument: Option<&Path>,
     executable: Option<&Path>,
@@ -131,16 +131,15 @@ pub fn find(
     let Some(executable) = executable else {
         return Err(LoadError::None);
     };
-    for path in beside(executable) {
-        if path.is_file() {
-            return LoadedProject::open(&path);
-        }
-    }
+    // The pack in the program comes first: it is a part of what was signed, and
+    // a file next to a program in a folder for downloads can be from anybody.
     match Pack::open(executable) {
-        Ok(pack) => LoadedProject::from_pack(&pack),
-        Err(PackError::NotAPack) => Err(LoadError::None),
-        Err(error) => Err(damaged(error)),
+        Ok(pack) => return LoadedProject::from_pack(&pack),
+        Err(PackError::NotAPack) => {}
+        Err(error) => return Err(damaged(error)),
     }
+    let place = beside(executable).into_iter().find(|path| path.is_file());
+    place.map_or(Err(LoadError::None), |path| LoadedProject::open(&path))
 }
 
 fn beside(executable: &Path) -> Vec<PathBuf> {
@@ -179,6 +178,52 @@ mod tests {
         std::fs::write(&picture, b"half").unwrap();
         fill(&pack, &folder).unwrap();
         assert_eq!(std::fs::read(&picture).unwrap(), b"picture");
+        std::fs::remove_dir_all(&made).unwrap();
+    }
+
+    /// An application of one file is started where it was downloaded to, and
+    /// any page can put a `project.pack` there.
+    #[test]
+    fn a_pack_next_to_an_application_of_one_file_does_not_replace_it() {
+        let made = std::env::temp_dir().join(format!("studio-beside-{}", std::process::id()));
+        let (own, other) = (made.join("own"), made.join("other"));
+        store::save(&Project::new("Own"), &own).unwrap();
+        store::save(&Project::new("Other"), &other).unwrap();
+        let program = made.join("app.exe");
+        let mut bytes = b"MZ a program".to_vec();
+        let pack = Pack::from_folder(&own).unwrap().to_bytes().unwrap();
+        bytes.extend(studio_model::pack::appendix(&pack));
+        std::fs::write(&program, &bytes).unwrap();
+        let planted = Pack::from_folder(&other).unwrap().to_bytes().unwrap();
+        std::fs::write(made.join("project.pack"), planted).unwrap();
+        assert_eq!(find(None, Some(&program)).unwrap().project.name, "Own");
+        // Without a pack of its own the one beside it is the application.
+        std::fs::write(&program, b"MZ a program").unwrap();
+        assert_eq!(find(None, Some(&program)).unwrap().project.name, "Other");
+        std::fs::remove_dir_all(&made).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_users_of_the_computer_cannot_look_into_the_data() {
+        use std::os::unix::fs::PermissionsExt;
+        let made = std::env::temp_dir().join(format!("studio-private-{}", std::process::id()));
+        std::fs::create_dir_all(&made).unwrap();
+        let folder = made.join("data/inner");
+        store::private_folder(&folder).unwrap();
+        store::private_folder(&folder).unwrap();
+        for folder in [&folder, &made.join("data")] {
+            let mode = std::fs::metadata(folder).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // One that an earlier version left open is closed.
+        let open = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&folder, open).unwrap();
+        store::private_folder(&folder).unwrap();
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // A folder of somebody else is not used.
+        assert!(store::private_folder(std::path::Path::new("/usr")).is_err());
         std::fs::remove_dir_all(&made).unwrap();
     }
 }

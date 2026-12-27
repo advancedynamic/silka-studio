@@ -8,17 +8,21 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use silka::core::signals::{untracked, Signal};
 use silka::core::task::Cancel;
+use studio_model::action::describe;
 use studio_model::formula::{resolve_template, truthy};
 use studio_model::source::is_private_address;
 use studio_model::{
-    Action, DataSource, NodeId, Operation, Purpose, Record, RestSource, SourceKind, Step, Tone,
-    Value,
+    Action, DataSource, DatabaseSource, NodeId, OAuth, Operation, Purpose, Record, RestSource,
+    SourceKind, Step, Tone, Value,
 };
 
-use crate::data::request::prepare;
+use crate::data::connect::{self, question as query_question};
+use crate::data::oauth::{Token, Visit};
+use crate::data::request::{prepare, Private};
 use crate::data::table::{Change, Shape, Worked};
 use crate::data::{rest, Failure};
 use crate::export;
@@ -26,6 +30,7 @@ use crate::parts::{Part, Prop, Sheet};
 use crate::scope::Names;
 use crate::services::{file_name, is_link, OpenAsk, SaveAsk};
 use crate::session::{put, Busy, Place, Question, Session};
+use crate::watch::Happening;
 
 /// Actions of one event, so that a circle of them cannot hang the window.
 const MAX_STEPS: u32 = 10_000;
@@ -50,10 +55,21 @@ struct Frame {
     on_error: Vec<Action>,
 }
 
+/// The rows a source brought.
+struct Loaded {
+    rows: Vec<Value>,
+    /// All there are, when the server said it.
+    total: Option<usize>,
+    /// There are more, which are not here.
+    cut: bool,
+}
+
 /// A list of actions on its way.
 pub(crate) struct Run {
     session: Session,
     place: Place,
+    /// The component it happened to; empty for the page itself.
+    from: NodeId,
     item: Option<Value>,
     result: Value,
     stack: Vec<Frame>,
@@ -85,6 +101,7 @@ impl Run {
         Self {
             session: session.clone(),
             place,
+            from: NodeId::new(),
             item: None,
             result: Value::Empty,
             stack: vec![Frame {
@@ -95,6 +112,11 @@ impl Run {
             steps: 0,
             busy: Mark::default(),
         }
+    }
+
+    pub fn from(mut self, node: NodeId) -> Self {
+        self.from = node;
+        self
     }
 
     pub fn item(mut self, item: Option<Value>) -> Self {
@@ -125,6 +147,16 @@ impl Run {
                 self.session.say(text, Tone::Error);
                 return;
             }
+            self.session.tell(|| {
+                let loaded = rt.batch(|| untracked(|| self.session.project()));
+                // What happens on a failure is told when it does.
+                let step = Action::new(action.step.clone());
+                Happening::Action {
+                    page: self.place.sheet.page.id.clone(),
+                    node: self.from.clone(),
+                    text: describe(&step, &loaded.project),
+                }
+            });
             match rt.batch(|| untracked(|| self.step(&action))) {
                 Ok(Flow::Next) => {}
                 Ok(Flow::Push(actions)) => self.stack.push(Frame {
@@ -169,13 +201,18 @@ impl Run {
             // Everybody was told already that they have to sign in again.
             return false;
         }
+        self.session.tell(|| Happening::Error {
+            page: self.place.sheet.page.id.clone(),
+            node: self.from.clone(),
+            text: failure.message.clone(),
+        });
         let mut handler = action.on_error.clone();
         while handler.is_empty() {
             let Some(frame) = self.stack.pop() else { break };
             handler = frame.on_error;
         }
         if handler.is_empty() {
-            self.session.say(failure.message, Tone::Error);
+            self.session.show(failure.message, Tone::Error);
             return false;
         }
         self.result = Value::Text(failure.message);
@@ -272,7 +309,7 @@ impl Run {
                 session.definition(&name)?;
                 return Ok(Flow::Wait(Box::new(move |run| {
                     let last = run.result.clone();
-                    session.load(&name, move |outcome| {
+                    session.refresh(&name, move |outcome| {
                         run.resume(&action, outcome.map(|()| last).map_err(Failure::from));
                     });
                 })));
@@ -284,8 +321,16 @@ impl Run {
             } => {
                 let input = Value::Record(self.record(input)?);
                 let definition = session.definition(source)?;
-                let SourceKind::Rest(service) = &definition.kind else {
-                    return Err(Failure::new(format!("“{source}” is not a web service.")));
+                let service = match &definition.kind {
+                    SourceKind::Rest(service) => service,
+                    SourceKind::Database(base) => {
+                        return self.query(action, &definition, base, operation, &input);
+                    }
+                    _ => {
+                        return Err(Failure::new(format!(
+                            "“{source}” is neither a web service nor a database."
+                        )));
+                    }
                 };
                 let operation = service.operation(operation).ok_or_else(|| {
                     Failure::new(format!("“{source}” has no operation “{operation}”."))
@@ -361,17 +406,16 @@ impl Run {
                         ask,
                         Box::new(move |path| {
                             let last = run.result.clone();
-                            host.tasks.spawn_blocking(
-                                move |_| std::fs::write(&path, bytes),
-                                move |done| {
-                                    let done = done.map(|()| last).map_err(|error| {
+                            host.work(
+                                move |_| {
+                                    std::fs::write(&path, bytes).map_err(|error| {
                                         Failure::new(format!(
                                             "The file cannot be saved: {}.",
                                             disk_problem(&error)
                                         ))
-                                    });
-                                    run.resume(&action, done);
+                                    })
                                 },
+                                move |done| run.resume(&action, done.map(|()| last)),
                             );
                         }),
                     );
@@ -383,6 +427,10 @@ impl Run {
                 return self.sign_in(action, &input, stay);
             }
             Step::SignOut => session.sign_out(),
+            Step::SetLanguage { language } => {
+                let code = self.text(language)?;
+                session.speak(code.trim()).map_err(Failure::new)?;
+            }
         }
         Ok(Flow::Next)
     }
@@ -399,7 +447,7 @@ impl Run {
     ) -> Result<Flow, Failure> {
         let session = self.session.clone();
         let private = session.private(definition);
-        let has_token = private.token.is_some();
+        let token = private.token.clone();
         let call = prepare(
             &definition.name,
             service,
@@ -414,10 +462,12 @@ impl Run {
         let sent = (operation.purpose == Purpose::Create).then(|| input.clone());
         Ok(Flow::Wait(Box::new(move |run| {
             run.busy.set(Busy::Waiting);
-            host.tasks.spawn_blocking(
+            let trace = call.trace.clone();
+            host.work(
                 move |cancel| rest::ask(&call, cancel),
                 move |answer| {
-                    let answer = session.checked(answer, has_token);
+                    session.tell_requests(&name, &trace);
+                    let answer = session.checked(answer, token.as_ref());
                     if reload && answer.is_ok() && session.is_wanted(&name) {
                         session.load(&name, |_| {});
                     }
@@ -472,17 +522,47 @@ impl Run {
                 let (action, name) = (action.clone(), definition.name.clone());
                 Ok(Flow::Wait(Box::new(move |run| {
                     let base = session.0.database.clone();
-                    host.tasks.spawn_blocking(
-                        move |_| base.work(&shape, change),
+                    host.work(
+                        move |_| base.work(&shape, change).map_err(Failure::from),
                         move |worked| {
                             let done = worked.map(|worked| session.take_table(&name, worked));
                             if done.is_ok() {
                                 session.load_same_table(&name);
                             }
-                            run.resume(&action, done.map_err(Failure::from));
+                            run.resume(&action, done);
                         },
                     );
                 })))
+            }
+            SourceKind::Database(base) => {
+                if base.table.trim().is_empty() {
+                    return Err(Failure::new(format!(
+                        "“{source}” has no table, so nothing can be added, changed or deleted. \
+                         Use one of its queries."
+                    )));
+                }
+                let deleted = (purpose == Purpose::Delete).then(|| key.clone());
+                let ask = match purpose {
+                    Purpose::Create => connect::Question::Create(values),
+                    Purpose::Update => connect::Question::Update(key, values),
+                    _ => connect::Question::Delete(key),
+                };
+                self.ask_database(
+                    action,
+                    &definition,
+                    base,
+                    ask,
+                    move |session, name, reply| {
+                        let source = session.source(name);
+                        if let (Some(key), Some(source)) = (&deleted, source) {
+                            let selected = source.selected.peek();
+                            if selected.field(&source.key_field) == Some(key) {
+                                put(source.selected, Value::Empty);
+                            }
+                        }
+                        deleted.is_none().then_some(reply.record)
+                    },
+                )
             }
             SourceKind::Sample(_) => {
                 let last = self.result.clone();
@@ -500,13 +580,164 @@ impl Run {
         }
     }
 
+    /// Runs a named query; its rows become `result`.
+    fn query(
+        &self,
+        action: &Action,
+        definition: &DataSource,
+        base: &DatabaseSource,
+        name: &str,
+        input: &Value,
+    ) -> Result<Flow, Failure> {
+        let query = base
+            .query(name)
+            .ok_or_else(|| Failure::new(format!("“{}” has no query “{name}”.", definition.name)))?;
+        let ask = query_question(query, &Names::request(&self.session, input))?;
+        self.ask_database(action, definition, base, ask, |_, _, reply| {
+            Some(if reply.page.rows.is_empty() && reply.page.changed > 0 {
+                Value::Number(reply.page.changed as f64)
+            } else {
+                Value::List(reply.page.rows)
+            })
+        })
+    }
+
+    /// Asks a database something. `result` makes the result of the action of
+    /// the answer; `None` leaves the one before.
+    fn ask_database(
+        &self,
+        action: &Action,
+        definition: &DataSource,
+        base: &DatabaseSource,
+        ask: connect::Question,
+        result: impl FnOnce(&Session, &str, connect::Reply) -> Option<Value> + 'static,
+    ) -> Result<Flow, Failure> {
+        let session = self.session.clone();
+        // Fails now when the settings are wrong, and not in the middle.
+        session.database_of(definition, base)?;
+        let (action, definition, base) = (action.clone(), definition.clone(), base.clone());
+        let changes = ask.changes();
+        Ok(Flow::Wait(Box::new(move |run| {
+            run.busy.set(Busy::Waiting);
+            // Whoever is told first has the run.
+            let run = Rc::new(RefCell::new(Some(run)));
+            let (later, asked) = (run.clone(), session.clone());
+            let (then, source) = (action.clone(), definition.clone());
+            let started = session.ask_database(&definition, &base, ask, move |reply| {
+                let Some(run) = later.borrow_mut().take() else {
+                    return;
+                };
+                let last = run.result.clone();
+                let answer = reply.map(|reply| {
+                    let result = result(&asked, &source.name, reply);
+                    if changes {
+                        asked.refresh_same_database(&source);
+                    }
+                    result.unwrap_or(last)
+                });
+                run.resume(&then, answer);
+            });
+            if let Err(failure) = started {
+                let run = run.borrow_mut().take();
+                if let Some(run) = run {
+                    run.resume(&action, Err(failure));
+                }
+            }
+        })))
+    }
+
+    /// Signs in on a page of the service, in the browser of the system.
+    fn sign_in_outside(
+        &self,
+        action: &Action,
+        oauth: &OAuth,
+        input: &Value,
+        stay: bool,
+    ) -> Result<Flow, Failure> {
+        let session = self.session.clone();
+        let loaded = session.project();
+        let settings = loaded.project.sign_in.as_ref();
+        let settings = settings.ok_or_else(|| Failure::new(NO_SIGN_IN))?;
+        let definition = session.definition(&settings.source)?;
+        let SourceKind::Rest(service) = &definition.kind else {
+            return Err(Failure::new("Signing in needs a web service."));
+        };
+        let origin = studio_model::source::origin(&service.base_url)
+            .filter(|_| is_private_address(&service.base_url))
+            .ok_or_else(|| Failure::new(OPEN_ADDRESS))?;
+        let token = Arc::new(Token::new(
+            origin,
+            &settings.header,
+            &settings.prefix,
+            Some(oauth),
+        ));
+        let limits = session.0.services.limits;
+        // What says who signed in, when there is such a thing.
+        let who = if settings.operation.is_empty() {
+            None
+        } else {
+            let operation = service
+                .operation(&settings.operation)
+                .ok_or_else(|| Failure::new("The web service has no operation for signing in."))?;
+            let private = Private {
+                token: Some(token.clone()),
+                ..session.private(&definition)
+            };
+            let names = Names::request(&session, input);
+            let title = &definition.name;
+            let mut call = prepare(title, service, operation, &private, &names, limits)?;
+            call.rows_path.clear();
+            Some(call)
+        };
+        let host = session.host().ok_or_else(not_running)?;
+        session.stop_visit();
+        let visit = Visit::new(oauth)?;
+        let url = visit.url.clone();
+        open_link(&session, &url)?;
+        let action = action.clone();
+        Ok(Flow::Wait(Box::new(move |run| {
+            run.busy.set(Busy::Waiting);
+            let asked = session.clone();
+            let got = token.clone();
+            let trace = who.as_ref().map(|call| call.trace.clone());
+            let task = host.work(
+                move |cancel| {
+                    visit.finish(&got, limits, cancel)?;
+                    match who {
+                        Some(call) => rest::ask(&call, cancel),
+                        None => Ok(Value::Empty),
+                    }
+                },
+                move |answer| {
+                    asked.close_visit();
+                    if let Some(trace) = trace {
+                        asked.tell_requests(&definition.name, &trace);
+                    }
+                    let done = answer.and_then(|answer| {
+                        asked.take_person(token, &answer, stay)?;
+                        Ok(asked.0.user.peek())
+                    });
+                    run.resume(
+                        &action,
+                        done.map_err(|failure| Failure::new(failure.message)),
+                    );
+                },
+            );
+            *session.0.visit.borrow_mut() = Some(task);
+            session.show_visit(&url);
+        })))
+    }
+
     fn sign_in(&self, action: &Action, input: &Value, stay: bool) -> Result<Flow, Failure> {
         let session = self.session.clone();
         let loaded = session.project();
         let project = &loaded.project;
         let Some(settings) = &project.sign_in else {
-            return Err(Failure::new("This application has no way to sign in."));
+            return Err(Failure::new(NO_SIGN_IN));
         };
+        if let Some(oauth) = &settings.oauth {
+            return self.sign_in_outside(action, oauth, input, stay);
+        }
         let definition = session.definition(&settings.source)?;
         let SourceKind::Rest(service) = &definition.kind else {
             return Err(Failure::new("Signing in needs a web service."));
@@ -515,9 +746,7 @@ impl Run {
             .operation(&settings.operation)
             .ok_or_else(|| Failure::new("The web service has no operation for signing in."))?;
         if !is_private_address(&service.base_url) {
-            return Err(Failure::new(
-                "The address for signing in is not protected. It must start with https://.",
-            ));
+            return Err(Failure::new(OPEN_ADDRESS));
         }
         let mut private = session.private(&definition);
         // Nobody signs in with the token of somebody else.
@@ -536,9 +765,11 @@ impl Run {
         let action = action.clone();
         Ok(Flow::Wait(Box::new(move |run| {
             run.busy.set(Busy::Waiting);
-            host.tasks.spawn_blocking(
+            let trace = call.trace.clone();
+            host.work(
                 move |cancel| rest::ask(&call, cancel),
                 move |answer| {
+                    session.tell_requests(&definition.name, &trace);
                     let done = match answer {
                         Ok(answer) => session
                             .signed_in_with(&answer, stay)
@@ -604,7 +835,11 @@ impl Run {
     }
 }
 
-fn not_running() -> Failure {
+const NO_SIGN_IN: &str = "This application has no way to sign in.";
+const OPEN_ADDRESS: &str =
+    "The address for signing in is not protected. It must start with https://.";
+
+pub(crate) fn not_running() -> Failure {
     Failure::new("The application is not running yet.")
 }
 
@@ -642,21 +877,96 @@ impl Session {
         self.source(name).is_some_and(|source| source.asked.get())
     }
 
-    /// Notices a token the service does not know any more.
-    fn checked<T>(&self, answer: Result<T, Failure>, has_token: bool) -> Result<T, Failure> {
+    /// Notices a token the service does not know any more. That of somebody
+    /// who signed out meanwhile says nothing about who is here now.
+    fn checked<T>(
+        &self,
+        answer: Result<T, Failure>,
+        token: Option<&Arc<Token>>,
+    ) -> Result<T, Failure> {
+        if let Some(token) = token {
+            self.keep_renewed(token);
+        }
         answer.map_err(|mut failure| {
-            if failure.refused && has_token {
-                self.sign_in_expired();
-            } else {
-                failure.refused = false;
+            match token {
+                Some(token) if failure.refused => {
+                    if self.is_current(token) {
+                        self.sign_in_expired();
+                    }
+                }
+                _ => failure.refused = false,
             }
             failure
         })
     }
 
+    /// Tells that the browser has the rest, with a way out for somebody who
+    /// closed it.
+    fn show_visit(&self, url: &str) {
+        let (session, url) = (self.clone(), url.to_string());
+        let answer = move |again: bool| {
+            session.0.visit_question.borrow_mut().take();
+            if !again {
+                return session.stop_visit();
+            }
+            match open_link(&session, &url) {
+                Ok(()) => session.show_visit(&url),
+                Err(failure) => {
+                    session.stop_visit();
+                    session.say(failure.message, Tone::Error);
+                }
+            }
+        };
+        let answer: crate::session::Answer = Rc::new(RefCell::new(Some(Box::new(answer))));
+        *self.0.visit_question.borrow_mut() = Some(answer.clone());
+        self.0.questions.update(|all| {
+            all.push(Question {
+                title: "Sign in in your browser".into(),
+                text: "The page for signing in is open there. This window goes on by itself when \
+                       you are done."
+                    .into(),
+                confirm: "Open the page again".into(),
+                cancel: "Cancel".into(),
+                danger: false,
+                answer,
+            });
+        });
+    }
+
+    /// Takes the note about the browser away.
+    fn close_visit(&self) {
+        self.0.visit.borrow_mut().take();
+        let Some(answer) = self.0.visit_question.borrow_mut().take() else {
+            return;
+        };
+        self.0
+            .questions
+            .update(|all| all.retain(|one| !Rc::ptr_eq(&one.answer, &answer)));
+    }
+
+    /// Gives up a sign-in that waits for the browser.
+    pub(crate) fn stop_visit(&self) {
+        let task = self.0.visit.borrow_mut().take();
+        if let Some(task) = task {
+            task.cancel();
+        }
+        self.close_visit();
+    }
+
     /// Loads the rows of a source. A request that is still running is given
     /// up, and everybody who waits hears of the newest one.
     pub(crate) fn load(&self, name: &str, then: impl FnOnce(Result<(), String>) + 'static) {
+        self.load_after(name, false, then);
+    }
+
+    /// [`Session::load`], after a short pause when somebody still types what
+    /// the request depends on.
+    pub(crate) fn load_after(
+        &self,
+        name: &str,
+        pause: bool,
+        then: impl FnOnce(Result<(), String>) + 'static,
+    ) {
         let (definition, source) = match (self.definition(name), self.source(name)) {
             (Ok(definition), Some(source)) => (definition, source),
             (Err(failure), _) => return then(Err(failure.message)),
@@ -665,7 +975,11 @@ impl Session {
         if matches!(definition.kind, SourceKind::Sample(_)) {
             return then(Ok(()));
         }
-        source.asked.set(true);
+        *source.used.borrow_mut() = Some(untracked(|| self.used_by(&definition)));
+        if !source.asked.replace(true) {
+            // From now on it is watched what the request depends on.
+            self.wake_loader();
+        }
         source.waiting.borrow_mut().push(Box::new(then));
         let turn = source.turn.get() + 1;
         source.turn.set(turn);
@@ -676,7 +990,8 @@ impl Session {
 
         let started = match &definition.kind {
             SourceKind::Table(_) => self.load_table(&definition, turn),
-            SourceKind::Rest(service) => self.load_service(&definition, service, turn),
+            SourceKind::Rest(service) => self.load_service(&definition, service, turn, pause),
+            SourceKind::Database(base) => self.load_database(&definition, base, turn, pause),
             SourceKind::Sample(_) => return,
         };
         if let Err(failure) = started {
@@ -689,10 +1004,10 @@ impl Session {
         let host = self.host().ok_or_else(not_running)?;
         let (session, name) = (self.clone(), definition.name.clone());
         let base = self.0.database.clone();
-        let task = host.tasks.spawn_blocking(
-            move |_| base.work(&shape, Change::None),
+        let task = host.work(
+            move |_| base.work(&shape, Change::None).map_err(Failure::from),
             move |worked| {
-                let done = worked.map_err(Failure::from).map(|worked| {
+                let done = worked.map(|worked| {
                     session.take_table(&name, worked);
                     None
                 });
@@ -708,13 +1023,14 @@ impl Session {
         definition: &DataSource,
         service: &RestSource,
         turn: u64,
+        pause: bool,
     ) -> Result<(), Failure> {
         let name = &definition.name;
         let operation = service
             .operation_for(Purpose::List)
             .ok_or_else(|| Failure::new(format!("“{name}” has no operation that gives a list.")))?;
         let private = self.private(definition);
-        let has_token = private.token.is_some();
+        let token = private.token.clone();
         let input = Value::Record(Record::new());
         let mut call = untracked(|| {
             prepare(
@@ -729,19 +1045,61 @@ impl Session {
         call.pagination = operation.pagination.clone();
         let host = self.host().ok_or_else(not_running)?;
         let (session, name) = (self.clone(), name.clone());
-        let task = host.tasks.spawn_blocking(
-            move |cancel: &Cancel| rest::rows(&call, cancel),
+        let trace = call.trace.clone();
+        let task = host.work(
+            move |cancel: &Cancel| {
+                if pause {
+                    connect::wait(cancel);
+                }
+                rest::rows(&call, cancel)
+            },
             move |rows| {
+                session.tell_requests(&name, &trace);
                 let newest = session
                     .source(&name)
                     .is_some_and(|source| source.turn.get() == turn);
                 // An old request must not sign anybody out.
                 if newest {
-                    let rows = session.checked(rows, has_token);
-                    session.loaded(&name, turn, rows.map(Some));
+                    let rows = session.checked(rows, token.as_ref());
+                    let rows = rows.map(|(rows, cut)| {
+                        Some(Loaded {
+                            rows,
+                            total: None,
+                            cut,
+                        })
+                    });
+                    session.loaded(&name, turn, rows);
                 }
             },
         );
+        self.keep_task(&definition.name, task);
+        Ok(())
+    }
+
+    fn load_database(
+        &self,
+        definition: &DataSource,
+        base: &DatabaseSource,
+        turn: u64,
+        pause: bool,
+    ) -> Result<(), Failure> {
+        let ask = self.list_question(definition, base, pause)?;
+        let (session, name) = (self.clone(), definition.name.clone());
+        let task = self.ask_database(definition, base, ask, move |reply| {
+            let reply = reply.and_then(|reply| {
+                if reply.not_there {
+                    return Err(Failure::new(format!(
+                        "The rows of “{name}” cannot be read. Check its table and its key field."
+                    )));
+                }
+                Ok(Some(Loaded {
+                    rows: reply.page.rows,
+                    total: reply.page.total,
+                    cut: reply.page.more || reply.page.cut,
+                }))
+            });
+            session.loaded(&name, turn, reply);
+        })?;
         self.keep_task(&definition.name, task);
         Ok(())
     }
@@ -753,7 +1111,7 @@ impl Session {
     }
 
     /// Takes what a request brought, unless a newer one is on its way.
-    fn loaded(&self, name: &str, turn: u64, rows: Result<Option<Vec<Value>>, Failure>) {
+    fn loaded(&self, name: &str, turn: u64, rows: Result<Option<Loaded>, Failure>) {
         let Some(source) = self.source(name) else {
             return;
         };
@@ -766,8 +1124,10 @@ impl Session {
             match rows {
                 Ok(rows) => {
                     put(source.error, String::new());
-                    if let Some(rows) = rows {
-                        self.set_rows(name, rows);
+                    if let Some(loaded) = rows {
+                        put(source.total, loaded.total);
+                        put(source.cut, loaded.cut);
+                        self.set_rows(name, loaded.rows);
                     }
                     Ok(())
                 }
@@ -948,6 +1308,7 @@ impl Session {
             ask,
             Box::new(move |path| {
                 let path = path.to_string_lossy().into_owned();
+                session.chose_file(&path);
                 session.enter(&part, &place, Value::Text(path));
             }),
         );

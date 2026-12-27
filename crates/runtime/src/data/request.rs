@@ -1,20 +1,27 @@
 //! Makes the request of an operation: fills in the formulas and puts every
 //! value into the address in a form that cannot change its meaning.
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use studio_model::formula::{eval, eval_text, parse_template, resolve_template, TemplatePart};
 use studio_model::source::{origin, HeaderValue, Operation, RestSource};
-use studio_model::{Method, Pagination, Scope};
+use studio_model::{BodyKind, Pagination, Scope, Value};
 
-use super::rest::Call;
+use super::oauth::Token;
+use super::rest::{Body, Call, Part};
 use super::{Failure, Limits};
+use crate::watch::Trace;
 
 /// What the application knows that must stay between it and one service.
 #[derive(Clone, Default)]
 pub(crate) struct Private {
     /// Secrets by the name in the project.
     pub secrets: Vec<(String, String)>,
-    /// The header of the person who signed in.
-    pub token: Option<(String, String)>,
+    pub token: Option<Arc<Token>>,
+    /// The files a person chose, the only ones that may be sent.
+    pub files: BTreeSet<String>,
 }
 
 /// Works out everything of a request while the values are at hand.
@@ -51,7 +58,20 @@ pub(crate) fn prepare(
     }
     url.push_str(&path);
 
+    let secret = |name: &str| {
+        let known = private.secrets.iter().find(|(known, _)| known == name);
+        known.map(|(_, value)| value.clone()).ok_or_else(|| {
+            Failure::new(format!(
+                "“{title}” needs “{name}”. Restart the application to enter it."
+            ))
+        })
+    };
+    let mut secret_query = Vec::new();
     for item in &operation.query {
+        if let Some(name) = &item.secret {
+            secret_query.push((item.name.clone(), secret(name)?));
+            continue;
+        }
         let value = resolve_template(&item.value, scope)
             .map_err(|error| wrong("The query", &error.message))?;
         if !value.is_empty() {
@@ -68,25 +88,22 @@ pub(crate) fn prepare(
                     eval_text(text, scope).map_err(|error| wrong("A header", &error.message))?;
                 headers.push((header.name.clone(), value));
             }
-            HeaderValue::Secret { secret, prefix, .. } => {
-                let Some((_, value)) = private.secrets.iter().find(|(name, _)| name == secret)
-                else {
-                    return Err(Failure::new(format!(
-                        "“{title}” needs “{secret}”. Restart the application to enter it."
-                    )));
-                };
+            HeaderValue::Secret {
+                secret: name,
+                prefix,
+                ..
+            } => {
+                let value = secret(name)?;
                 secret_headers.push((header.name.clone(), format!("{prefix}{value}")));
             }
         }
     }
-    secret_headers.extend(private.token.clone());
-
-    let body = resolve_template(&operation.body, scope)
+    let body = resolve_template(&operation.sent_body(), scope)
         .map_err(|error| wrong("What is sent", &error.message))?;
-    let body = if body.is_empty() || operation.method == Method::Get {
+    let body = if body.is_empty() {
         None
     } else {
-        Some(body.to_json().to_string().into_bytes())
+        Some(written(operation, body, private)?)
     };
     Ok(Call {
         title: title.to_string(),
@@ -95,11 +112,75 @@ pub(crate) fn prepare(
         origin,
         headers,
         secret_headers,
+        secret_query,
+        token: private.token.clone(),
         body,
         rows_path: operation.rows_path.clone(),
         pagination: Pagination::None,
         limits,
+        trace: Trace::default(),
     })
+}
+
+/// The body in the form the service wants.
+fn written(operation: &Operation, body: Value, private: &Private) -> Result<Body, Failure> {
+    if operation.body_kind == BodyKind::Json {
+        return Ok(Body::Ready(
+            "application/json".into(),
+            body.to_json().to_string().into_bytes(),
+        ));
+    }
+    let Value::Record(fields) = body else {
+        return Err(Failure::new(format!(
+            "“{}” can only send a record with fields as a form.",
+            operation.name
+        )));
+    };
+    // A list is the same field several times, as in a web page.
+    let mut pairs: Vec<(String, Value)> = Vec::new();
+    for (name, value) in fields {
+        match value {
+            Value::List(items) => pairs.extend(items.into_iter().map(|item| (name.clone(), item))),
+            Value::Empty => {}
+            value => pairs.push((name, value)),
+        }
+    }
+    let text = |value: &Value| match value {
+        Value::Record(_) | Value::List(_) => value.to_json().to_string(),
+        // What a program expects, not what a person reads.
+        Value::Bool(yes) => yes.to_string(),
+        value => value.to_text(),
+    };
+    if operation.body_kind == BodyKind::Form {
+        let pairs: Vec<String> = pairs
+            .iter()
+            .map(|(name, value)| format!("{}={}", encode(name), encode(&text(value))))
+            .collect();
+        return Ok(Body::Ready(
+            "application/x-www-form-urlencoded".into(),
+            pairs.join("&").into_bytes(),
+        ));
+    }
+    let mut parts = Vec::new();
+    for (name, value) in pairs {
+        if !operation.files.contains(&name) {
+            parts.push(Part::Text(name, text(&value)));
+            continue;
+        }
+        let path = value.to_text();
+        if path.is_empty() {
+            continue;
+        }
+        // A text from somewhere else must not send away a file of this
+        // computer.
+        if !private.files.contains(&path) {
+            return Err(Failure::new(format!(
+                "Choose the file for “{name}” again. Only a file that you chose can be sent."
+            )));
+        }
+        parts.push(Part::File(name, PathBuf::from(path)));
+    }
+    Ok(Body::Parts(parts))
 }
 
 /// The path with every value percent-encoded by itself, so a value with a `/`
@@ -137,7 +218,7 @@ pub(crate) fn add_query(url: &mut String, name: &str, value: &str) {
 }
 
 /// Percent-encodes everything that is not a letter, a digit or `-._~`.
-fn encode(text: &str) -> String {
+pub(crate) fn encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
@@ -153,7 +234,7 @@ fn encode(text: &str) -> String {
 mod tests {
     use super::*;
     use studio_model::source::{Header, QueryItem};
-    use studio_model::{Purpose, Value};
+    use studio_model::{Method, Purpose};
 
     struct Input(Value);
 
@@ -252,13 +333,15 @@ mod tests {
         };
         assert!(make(&private).err().unwrap().message.contains("api key"));
         private.secrets.push(("api key".into(), "s3cret".into()));
-        private.token = Some(("Authorization".into(), "Bearer t".into()));
         let call = make(&private).unwrap();
         assert_eq!(
             call.headers,
             [("X-Client".to_string(), "studio 1".to_string())]
         );
-        assert_eq!(call.secret_headers.len(), 2);
+        assert_eq!(
+            call.secret_headers,
+            [("X-Key".to_string(), "Key s3cret".to_string())]
+        );
         assert_eq!(call.url, "https://api.example.com/things");
     }
 }

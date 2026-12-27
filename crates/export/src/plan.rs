@@ -26,8 +26,9 @@ pub struct Plan<'a> {
 pub struct SignInPlan<'a> {
     pub settings: &'a SignIn,
     pub source: usize,
-    /// The function in the module of the source.
-    pub function: String,
+    /// The function in the module of the source. There is none when the browser
+    /// does everything.
+    pub function: Option<String>,
     /// The page to sign in on.
     pub page: String,
 }
@@ -154,11 +155,14 @@ impl<'a> Plan<'a> {
     pub fn sign_in(&self) -> Option<SignInPlan<'a>> {
         let settings = self.project.sign_in.as_ref()?;
         let source = self.source(&settings.source)?;
-        let function = self.sources[source].operations.get(&settings.operation)?;
+        let function = self.sources[source].operations.get(&settings.operation);
+        if function.is_none() && (settings.oauth.is_none() || !settings.operation.is_empty()) {
+            return None;
+        }
         Some(SignInPlan {
             settings,
             source,
-            function: function.clone(),
+            function: function.cloned(),
             page: self.page(&settings.page)?.variant.clone(),
         })
     }
@@ -198,12 +202,26 @@ impl<'a> Plan<'a> {
             .sources
             .iter()
             .any(|source| match &source.kind {
-                SourceKind::Rest(rest) => rest.headers.iter().any(|header| {
-                    matches!(header.value, HeaderValue::Secret { .. })
-                        || crate::data::is_exposed_header(header)
-                }),
+                SourceKind::Rest(rest) => {
+                    rest.headers.iter().any(|header| {
+                        matches!(header.value, HeaderValue::Secret { .. })
+                            || crate::data::is_exposed_header(header)
+                    }) || rest
+                        .operations
+                        .iter()
+                        .flat_map(|operation| &operation.query)
+                        .any(crate::data::is_secret_item)
+                }
+                SourceKind::Database(_) => true,
                 _ => false,
             })
+    }
+
+    pub fn has_databases(&self) -> bool {
+        self.project
+            .sources
+            .iter()
+            .any(|source| matches!(source.kind, SourceKind::Database(_)))
     }
 }
 
@@ -421,12 +439,15 @@ impl<'a> PagePlan<'a> {
 impl<'a> SourcePlan<'a> {
     fn new(source: &'a DataSource, ident: String, row: String) -> Self {
         let mut operations = BTreeMap::new();
-        if let SourceKind::Rest(rest) = &source.kind {
-            let mut names = Taken::with(&["app", "input", "authorized", "base", "address"]);
-            for operation in &rest.operations {
-                let name = names.free(&snake(&operation.name, "operation"));
-                operations.entry(operation.name.clone()).or_insert(name);
-            }
+        let named: Vec<&String> = match &source.kind {
+            SourceKind::Rest(rest) => rest.operations.iter().map(|one| &one.name).collect(),
+            SourceKind::Database(base) => base.queries.iter().map(|one| &one.name).collect(),
+            _ => Vec::new(),
+        };
+        let mut names = Taken::with(&["app", "input", "authorized", "base", "address"]);
+        for named in named {
+            let name = names.free(&snake(named, "operation"));
+            operations.entry(named.clone()).or_insert(name);
         }
         let plan = Self {
             source,
@@ -474,6 +495,10 @@ impl<'a> SourcePlan<'a> {
         let declared = self.source.fields.iter().find(|field| field.name == name);
         match declared.map(|field| field.kind) {
             Some(VariableKind::Text | VariableKind::Date) => return Ty::Str,
+            // A number a computer cannot count exactly comes as a text.
+            Some(VariableKind::Number) if matches!(self.source.kind, SourceKind::Database(_)) => {
+                return Ty::Val;
+            }
             Some(VariableKind::Number) => {
                 let ids = is_key && !values.is_empty() && values.iter().all(|value| whole(value));
                 return if ids { Ty::OptInt } else { Ty::OptNum };

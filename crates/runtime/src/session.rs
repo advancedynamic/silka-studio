@@ -5,7 +5,7 @@
 //! straight from the project.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,18 +17,22 @@ use silka::widgets::ToastState;
 use silka::FileChooser;
 use studio_model::source::{origin, HeaderValue};
 use studio_model::{
-    DataSource, NodeId, Page, PageId, Project, Record, SignIn, SourceKind, Tone, Value,
-    VariableKind,
+    DataSource, DatabaseSource, DatabaseUser, NodeId, Page, PageId, Project, Record, RestSource,
+    SignIn, SourceKind, Tone, Value, Variable, VariableKind,
 };
 
 use crate::actions::Run;
+use crate::data::connect::Shared;
+use crate::data::oauth::Token;
 use crate::data::request::Private;
 use crate::data::table::Database;
+use crate::live::{Live, Wanted};
 use crate::parts::{Part, Prop, Sheet};
 use crate::project::LoadedProject;
 use crate::scope::Names;
 use crate::services::{FileDialogs, Services};
 use crate::view::overlays::Popup;
+use crate::watch::{Happening, Trace};
 
 /// Whether an application is being drawn or used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +50,12 @@ pub(crate) struct Inner {
     pub mode: Mode,
     pub rt: Runtime,
     pub services: Services,
+    /// The project in the language that is shown.
     project: Signal<Rc<LoadedProject>>,
+    /// The project as it was written.
+    written: RefCell<Rc<LoadedProject>>,
+    /// The language somebody chose, or the best one for this computer.
+    language: RefCell<String>,
     sheets: RefCell<HashMap<PageId, Rc<Sheet>>>,
     /// Pictures by their path in the project; `None` for a broken one.
     pub pictures: RefCell<HashMap<String, Option<Picture>>>,
@@ -61,7 +70,14 @@ pub(crate) struct Inner {
     /// Inputs whose value is being worked out, to notice circles.
     pub resolving: RefCell<Vec<NodeId>>,
     pub user: Signal<Value>,
-    token: RefCell<Option<Token>>,
+    token: RefCell<Option<Arc<Token>>>,
+    /// Whether the person wants to stay signed in.
+    stays: Cell<bool>,
+    /// A sign-in that waits for the browser.
+    pub visit: RefCell<Option<TaskHandle>>,
+    pub visit_question: RefCell<Option<Answer>>,
+    /// The files a person chose. No other one is ever sent.
+    chosen: RefCell<BTreeSet<String>>,
     secrets: RefCell<HashMap<String, String>>,
     pub missing: Signal<Vec<MissingSecret>>,
     page: Signal<PageId>,
@@ -73,8 +89,12 @@ pub(crate) struct Inner {
     /// Pages opened since somebody did something, to stop pages that send
     /// people back and forth.
     pub hops: Cell<u32>,
-    /// Sources somebody looks at that were not loaded yet.
-    wanted: RefCell<VecDeque<String>>,
+    /// What somebody looks at that was not loaded yet.
+    wanted: RefCell<VecDeque<Wanted>>,
+    /// The connections to databases by the name of their source.
+    pub connections: RefCell<HashMap<String, Shared>>,
+    /// The tables and lists whose rows a database works out.
+    pub live: RefCell<HashMap<InputKey, Rc<Live>>>,
     pub wanted_signal: Signal<u64>,
     /// Open dialogs, the front one last.
     pub dialogs: Signal<Vec<NodeId>>,
@@ -135,6 +155,10 @@ pub(crate) struct Source {
     pub selected: Signal<Value>,
     pub loading: Signal<bool>,
     pub error: Signal<String>,
+    /// How many rows there are in all, when the server said it.
+    pub total: Signal<Option<usize>>,
+    /// Only the first rows are here, because there are too many.
+    pub cut: Signal<bool>,
     pub key_field: String,
     /// Whether loading has begun.
     pub asked: Cell<bool>,
@@ -145,12 +169,9 @@ pub(crate) struct Source {
     pub task: RefCell<Option<TaskHandle>>,
     #[allow(clippy::type_complexity)]
     pub waiting: RefCell<Vec<Box<dyn FnOnce(Result<(), String>)>>>,
-}
-
-struct Token {
-    origin: String,
-    header: String,
-    value: String,
+    /// The values its request was made with, to load it again when one of them
+    /// changes.
+    pub used: RefCell<Option<Vec<(String, Value)>>>,
 }
 
 /// A key the person has to enter before the application can work.
@@ -161,7 +182,12 @@ pub(crate) struct MissingSecret {
     pub source: String,
     /// The only place it is sent to.
     pub origin: String,
+    /// A user name, which may be seen while it is typed.
+    pub is_user: bool,
 }
+
+/// What a question does with yes or no. The first answer takes it.
+pub(crate) type Answer = Rc<RefCell<Option<Box<dyn FnOnce(bool)>>>>;
 
 #[derive(Clone)]
 pub(crate) struct Question {
@@ -171,7 +197,7 @@ pub(crate) struct Question {
     pub cancel: String,
     pub danger: bool,
     #[allow(clippy::type_complexity)]
-    pub answer: Rc<RefCell<Option<Box<dyn FnOnce(bool)>>>>,
+    pub answer: Answer,
 }
 
 /// The variables with `remember`, and when they have to be written.
@@ -255,6 +281,8 @@ impl Place {
 }
 
 const REMEMBERED: &str = "remembered.json";
+/// Next to the variables. None of them can have this name.
+const REMEMBERED_LANGUAGE: &str = "chosen language";
 
 /// Nobody signed in.
 fn nobody() -> Value {
@@ -310,6 +338,15 @@ pub(crate) fn fitted(value: Value, kind: VariableKind) -> Result<Value, String> 
     }
 }
 
+/// What a variable starts with before formulas are worked out, so that a start
+/// value can use another variable.
+fn first_value(variable: &Variable) -> Value {
+    match &variable.initial {
+        Value::Formula(_) | Value::Empty => variable.kind.empty_value(),
+        value => value.clone(),
+    }
+}
+
 impl Session {
     pub fn new(rt: &Runtime, project: LoadedProject, mode: Mode) -> Self {
         let services = match mode {
@@ -328,10 +365,13 @@ impl Session {
         services: Services,
     ) -> Self {
         let start = project.project.start_page.clone();
+        let project = Rc::new(project);
         let session = Self(Rc::new(Inner {
             mode,
             rt: rt.clone(),
-            project: rt.signal(Rc::new(project)),
+            project: rt.signal(project.clone()),
+            language: RefCell::new(project.project.languages.main.clone()),
+            written: RefCell::new(project),
             sheets: RefCell::default(),
             pictures: RefCell::default(),
             variables: RefCell::default(),
@@ -343,6 +383,10 @@ impl Session {
             resolving: RefCell::default(),
             user: rt.signal(nobody()),
             token: RefCell::default(),
+            stays: Cell::new(false),
+            visit: RefCell::default(),
+            visit_question: RefCell::default(),
+            chosen: RefCell::default(),
             secrets: RefCell::default(),
             missing: rt.signal(Vec::new()),
             page: rt.signal(start),
@@ -351,6 +395,8 @@ impl Session {
             opened: RefCell::default(),
             hops: Cell::new(0),
             wanted: RefCell::default(),
+            connections: RefCell::default(),
+            live: RefCell::default(),
             wanted_signal: rt.signal(0),
             dialogs: rt.signal(Vec::new()),
             revealed: rt.signal(None),
@@ -368,10 +414,6 @@ impl Session {
     }
 
     fn start(&self) {
-        let loaded = self.0.project.peek();
-        let project = &loaded.project;
-        let rt = &self.0.rt;
-
         let path = self
             .0
             .services
@@ -386,6 +428,16 @@ impl Session {
             .unwrap_or_default();
         self.0.remembered.borrow_mut().path = path;
 
+        let loaded = self.0.written.borrow().clone();
+        let languages = &loaded.project.languages;
+        let best = match kept.field(REMEMBERED_LANGUAGE).and_then(Value::as_text) {
+            Some(code) if languages.has(code) => code,
+            _ => languages.best_for(&self.0.services.language),
+        };
+        self.show_in(best);
+        let loaded = self.0.project.peek();
+        let project = &loaded.project;
+
         // First what is written in the project, so that a start value can use
         // another variable.
         for variable in &project.variables {
@@ -394,61 +446,70 @@ impl Session {
                 .then(|| kept.field(&variable.name).cloned())
                 .flatten()
                 .filter(|value| variable.kind.accepts(value));
-            let value = old.unwrap_or_else(|| match &variable.initial {
-                Value::Formula(_) | Value::Empty => variable.kind.empty_value(),
-                value => value.clone(),
-            });
+            let value = old.unwrap_or_else(|| first_value(variable));
             self.0
                 .variables
                 .borrow_mut()
-                .insert(variable.name.to_lowercase(), rt.signal(value));
+                .insert(variable.name.to_lowercase(), self.0.rt.signal(value));
         }
         for source in &project.sources {
-            let rows: Vec<Value> = match &source.kind {
-                SourceKind::Sample(sample) => {
-                    sample.rows.iter().cloned().map(Value::Record).collect()
-                }
-                _ => Vec::new(),
-            };
-            let outside = !matches!(source.kind, SourceKind::Sample(_));
-            self.0.sources.borrow_mut().insert(
-                source.name.to_lowercase(),
-                Rc::new(Source {
-                    rows: rt.signal(Rc::new(rows)),
-                    selected: rt.signal(Value::Empty),
-                    loading: rt.signal(outside),
-                    error: rt.signal(String::new()),
-                    key_field: source.key_field.clone(),
-                    asked: Cell::new(!outside),
-                    turn: Cell::new(0),
-                    order: Cell::new(0),
-                    task: RefCell::default(),
-                    waiting: RefCell::default(),
-                }),
-            );
+            self.add_source(source);
         }
-        let sheet = project
-            .page(&project.start_page)
-            .map(|page| self.sheet(page));
-        if let Some(sheet) = sheet {
-            let place = Place::of(sheet);
-            for variable in &project.variables {
-                let kept = variable.remember && kept.field(&variable.name).is_some();
-                if let (Value::Formula(_), false) = (&variable.initial, kept) {
-                    let value = Prop::of(&variable.initial, false).get(&Names::at(self, &place));
-                    if let Ok(value) = value
-                        .map_err(|_| ())
-                        .and_then(|v| fitted(v, variable.kind).map_err(|_| ()))
-                    {
-                        if let Some(signal) = self.variable(&variable.name) {
-                            signal.set(value);
-                        }
-                    }
-                }
-            }
-        }
+        self.work_out_starts(project, &|variable| {
+            !(variable.remember && kept.field(&variable.name).is_some())
+        });
         self.read_secrets(project);
         self.sign_in_again(project);
+    }
+
+    fn add_source(&self, source: &DataSource) {
+        let rt = &self.0.rt;
+        let rows: Vec<Value> = match &source.kind {
+            SourceKind::Sample(sample) => sample.rows.iter().cloned().map(Value::Record).collect(),
+            _ => Vec::new(),
+        };
+        let outside = !matches!(source.kind, SourceKind::Sample(_));
+        self.0.sources.borrow_mut().insert(
+            source.name.to_lowercase(),
+            Rc::new(Source {
+                rows: rt.signal(Rc::new(rows)),
+                selected: rt.signal(Value::Empty),
+                loading: rt.signal(outside),
+                error: rt.signal(String::new()),
+                total: rt.signal(None),
+                cut: rt.signal(false),
+                key_field: source.key_field.clone(),
+                asked: Cell::new(!outside),
+                turn: Cell::new(0),
+                order: Cell::new(0),
+                task: RefCell::default(),
+                waiting: RefCell::default(),
+                used: RefCell::default(),
+            }),
+        );
+    }
+
+    /// Works out the start values that are formulas, for the variables `which`
+    /// says yes to.
+    fn work_out_starts(&self, project: &Project, which: &dyn Fn(&Variable) -> bool) {
+        let Some(page) = project.page(&project.start_page) else {
+            return;
+        };
+        let place = Place::of(self.sheet(page));
+        for variable in project.variables.iter().filter(|variable| which(variable)) {
+            if !matches!(variable.initial, Value::Formula(_)) {
+                continue;
+            }
+            let value = Prop::of(&variable.initial, false).get(&Names::at(self, &place));
+            let value = value
+                .ok()
+                .and_then(|value| fitted(value, variable.kind).ok());
+            if let (Some(value), Some(signal)) =
+                (value, self.variable(&variable.name.to_lowercase()))
+            {
+                signal.set(value);
+            }
+        }
     }
 
     // -- the project --------------------------------------------------------
@@ -458,15 +519,156 @@ impl Session {
         self.0.project.get()
     }
 
-    /// Shows a changed project on the canvas. Only for [`Mode::Design`]: a
-    /// running application keeps the project it started with.
+    /// Takes over a changed project. An application that runs keeps what
+    /// people did in it, wherever that still fits: the page, what was entered,
+    /// variables, and the rows of data that did not change.
     pub fn set_project(&self, project: LoadedProject) {
-        if self.0.mode == Mode::Design && *self.0.project.peek() != project {
-            if self.0.project.peek_with(|old| old.folder != project.folder) {
-                self.0.pictures.borrow_mut().clear();
-            }
-            self.0.project.set(Rc::new(project));
+        let old = self.0.written.borrow().clone();
+        if *old == project {
+            return;
         }
+        let new = Rc::new(project);
+        self.0.rt.clone().batch(|| {
+            untracked(|| {
+                if !self.is_design() || old.folder != new.folder {
+                    self.0.pictures.borrow_mut().clear();
+                }
+                *self.0.written.borrow_mut() = new.clone();
+                let language = self.0.language.borrow().clone();
+                self.show_in(if new.project.languages.has(&language) {
+                    &language
+                } else {
+                    &new.project.languages.main
+                });
+                if !self.is_design() {
+                    self.take_over(&old.project, &new.project);
+                }
+            });
+        });
+    }
+
+    fn take_over(&self, old: &Project, new: &Project) {
+        let started = |variable: &Variable| {
+            let before = old.variables.iter().find(|v| v.name == variable.name);
+            before.is_none_or(|before| {
+                before.kind != variable.kind || before.initial != variable.initial
+            })
+        };
+        let names: BTreeSet<String> = new
+            .variables
+            .iter()
+            .map(|variable| variable.name.to_lowercase())
+            .collect();
+        self.0
+            .variables
+            .borrow_mut()
+            .retain(|name, _| names.contains(name));
+        for variable in new.variables.iter().filter(|variable| started(variable)) {
+            let name = variable.name.to_lowercase();
+            let value = first_value(variable);
+            match self.variable(&name) {
+                Some(signal) => put(signal, value),
+                None => {
+                    let signal = self.0.rt.signal(value);
+                    self.0.variables.borrow_mut().insert(name, signal);
+                }
+            }
+        }
+
+        let mut gone = BTreeSet::new();
+        for source in &old.sources {
+            if new.source(&source.name) != Some(source) {
+                gone.insert(source.name.to_lowercase());
+            }
+        }
+        for name in &gone {
+            if let Some(source) = self.0.sources.borrow_mut().remove(name) {
+                if let Some(task) = source.task.borrow_mut().take() {
+                    task.cancel();
+                }
+            }
+        }
+        self.0
+            .connections
+            .borrow_mut()
+            .retain(|name, _| !gone.contains(&name.to_lowercase()));
+        self.0
+            .live
+            .borrow_mut()
+            .retain(|_, live| !gone.contains(&live.source.to_lowercase()));
+        for source in &new.sources {
+            if self.source(&source.name).is_none() {
+                self.add_source(source);
+            }
+        }
+        self.work_out_starts(new, &started);
+
+        let kind = |project: &Project, node: &NodeId| {
+            project.node(node).map(|(_, node)| node.kind.clone())
+        };
+        let same = |key: &InputKey| {
+            let now = kind(new, &key.node);
+            now.is_some() && now == kind(old, &key.node)
+        };
+        self.0.inputs.borrow_mut().retain(|key, _| same(key));
+        self.0.picks.borrow_mut().retain(|key, _| same(key));
+
+        self.0
+            .history
+            .borrow_mut()
+            .retain(|page| new.page(page).is_some());
+        if new.page(&self.0.page.peek()).is_none() {
+            self.0.page.set(new.start_page.clone());
+        }
+        let mut dialogs = self.0.dialogs.peek();
+        dialogs.retain(|dialog| new.node(dialog).is_some());
+        put(self.0.dialogs, dialogs);
+        self.0.popup.set(None);
+
+        let place = |project: &Project| Self::token_origin(project).map(|(_, origin)| origin);
+        if old.sign_in != new.sign_in || place(old) != place(new) {
+            *self.0.token.borrow_mut() = None;
+            self.0.user.set(nobody());
+            self.sign_in_again(new);
+        }
+        self.read_secrets(new);
+    }
+
+    /// Shows the application in one of its languages and remembers it.
+    pub fn speak(&self, code: &str) -> Result<(), String> {
+        if !self.0.written.borrow().project.languages.has(code) {
+            return Err(format!(
+                "This application does not speak {}.",
+                studio_model::language::language_title(code)
+            ));
+        }
+        if *self.0.language.borrow() != code {
+            self.show_in(code);
+            if !self.is_design() {
+                self.0.remembered.borrow_mut().changed = true;
+                self.write_remembered();
+            }
+        }
+        Ok(())
+    }
+
+    /// The code of the language that is shown.
+    pub fn language(&self) -> String {
+        self.project().project.languages.main.clone()
+    }
+
+    fn show_in(&self, code: &str) {
+        let written = self.0.written.borrow().clone();
+        *self.0.language.borrow_mut() = code.into();
+        let shown = if code == written.project.languages.main {
+            written
+        } else {
+            Rc::new(LoadedProject {
+                project: written.project.in_language(code),
+                folder: written.folder.clone(),
+            })
+        };
+        self.0.project.set(shown);
     }
 
     /// Reads a picture again after its file changed.
@@ -518,12 +720,41 @@ impl Session {
         self.0.host.borrow().clone().filter(|_| !self.is_design())
     }
 
-    pub(crate) fn say(&self, text: impl Into<String>, tone: Tone) {
-        use silka::widgets::{toast, ToastTone};
-        let text = text.into();
-        if text.is_empty() {
-            return;
+    /// Tells somebody who watches what happens.
+    pub(crate) fn tell(&self, happening: impl FnOnce() -> Happening) {
+        if let Some(watch) = &self.0.services.watch {
+            watch(&happening());
         }
+    }
+
+    /// Tells about the requests that `trace` has.
+    pub(crate) fn tell_requests(&self, source: &str, trace: &Trace) {
+        for sent in trace.take() {
+            self.tell(|| Happening::Request {
+                source: source.into(),
+                method: sent.method.into(),
+                address: sent.address,
+                status: sent.status,
+                ms: sent.ms,
+                error: sent.error,
+            });
+        }
+    }
+
+    pub(crate) fn say(&self, text: impl Into<String>, tone: Tone) {
+        let text = text.into();
+        if !text.is_empty() {
+            self.tell(|| Happening::Message {
+                text: text.clone(),
+                tone,
+            });
+            self.show(text, tone);
+        }
+    }
+
+    /// Shows a message without telling who watches, who knows it already.
+    pub(crate) fn show(&self, text: String, tone: Tone) {
+        use silka::widgets::{toast, ToastTone};
         let tone = match tone {
             Tone::Info => ToastTone::Info,
             Tone::Success => ToastTone::Success,
@@ -655,6 +886,7 @@ impl Session {
             return None;
         }
         *opened = Some(id.clone());
+        self.tell(|| Happening::Page { id: id.clone() });
         Some(id)
     }
 
@@ -705,8 +937,11 @@ impl Session {
             (path, self.0.remembered_bytes())
         };
         let session = self.clone();
-        host.tasks.spawn_blocking(
-            move |_| write_file(&path, &bytes),
+        host.work(
+            move |_| {
+                write_file(&path, &bytes);
+                Ok(())
+            },
             move |_| {
                 session.0.remembered.borrow_mut().writing = false;
                 session.write_remembered();
@@ -773,14 +1008,23 @@ impl Session {
     pub(crate) fn source_on_screen(&self, name: &str) -> Option<Rc<Source>> {
         let source = self.source(name)?;
         if !source.asked.replace(true) {
-            self.0.wanted.borrow_mut().push_back(name.to_lowercase());
-            let count = self.0.wanted_signal.peek();
-            self.0.wanted_signal.set(count + 1);
+            self.want(Wanted::Source(name.to_lowercase()));
         }
         Some(source)
     }
 
-    pub(crate) fn next_wanted(&self) -> Option<String> {
+    /// Notes what has to be loaded. It happens right after the page is built.
+    pub(crate) fn want(&self, wanted: Wanted) {
+        self.0.wanted.borrow_mut().push_back(wanted);
+        self.wake_loader();
+    }
+
+    pub(crate) fn wake_loader(&self) {
+        let count = self.0.wanted_signal.peek();
+        self.0.wanted_signal.set(count + 1);
+    }
+
+    pub(crate) fn next_wanted(&self) -> Option<Wanted> {
         self.0.wanted.borrow_mut().pop_front()
     }
 
@@ -795,13 +1039,12 @@ impl Session {
 
     fn read_secrets(&self, project: &Project) {
         let mut missing: Vec<MissingSecret> = Vec::new();
-        for (source, origin, name) in secrets_of(project) {
-            let one = MissingSecret {
-                name,
-                source,
-                origin,
-            };
+        for one in secrets_of(project) {
             let key = one.key();
+            // Reading the keychain again could ask the person again.
+            if self.0.secrets.borrow().contains_key(&key) {
+                continue;
+            }
             if missing.iter().any(|other| other.key() == key) {
                 continue;
             }
@@ -837,25 +1080,53 @@ impl Session {
         };
         let secrets = self.0.secrets.borrow();
         Private {
-            secrets: rest
-                .headers
-                .iter()
-                .filter_map(|header| match &header.value {
-                    HeaderValue::Secret { secret, .. } => {
-                        let value = secrets.get(&secret_key(&origin, secret))?;
-                        Some((secret.clone(), value.clone()))
-                    }
-                    HeaderValue::Text(_) => None,
+            secrets: rest_secrets(rest)
+                .into_iter()
+                .filter_map(|secret| {
+                    let value = secrets.get(&secret_key(&origin, &secret))?;
+                    Some((secret, value.clone()))
                 })
                 .collect(),
             token: self
                 .0
                 .token
                 .borrow()
-                .as_ref()
-                .filter(|token| token.origin == origin)
-                .map(|token| (token.header.clone(), token.value.clone())),
+                .clone()
+                .filter(|token| token.origin == origin),
+            files: self.0.chosen.borrow().clone(),
         }
+    }
+
+    /// Notes that a person chose this file, so that it may be sent.
+    pub(crate) fn chose_file(&self, path: &str) {
+        self.0.chosen.borrow_mut().insert(path.into());
+    }
+
+    /// The user and the password of a database.
+    pub(crate) fn login(&self, base: &DatabaseSource) -> Option<(String, String)> {
+        let secrets = self.0.secrets.borrow();
+        let address = base.address();
+        let password = secrets.get(&secret_key(&address, &base.password))?;
+        let user = match &base.user {
+            DatabaseUser::Fixed(user) => user.clone(),
+            DatabaseUser::AskEachPerson => secrets.get(&user_key(&address))?.clone(),
+        };
+        Some((user, password.clone()))
+    }
+
+    /// Asks for the password of a database once more.
+    pub(crate) fn forget_login(&self, definition: &DataSource) {
+        let mut project = Project::new("");
+        project.sources.push(definition.clone());
+        let mut missing = self.0.missing.peek();
+        for one in secrets_of(&project) {
+            let _ = self.0.services.secrets.forget(&one.key());
+            self.0.secrets.borrow_mut().remove(&one.key());
+            if !missing.iter().any(|other| other.key() == one.key()) {
+                missing.push(one);
+            }
+        }
+        self.0.missing.set(missing);
     }
 
     /// Where the token of the project belongs.
@@ -873,9 +1144,8 @@ impl Session {
         let Some((sign_in, origin)) = Self::token_origin(&loaded.project) else {
             return Err("This application has no service for signing in.".into());
         };
-        let at = |path: &str| answer.at_path(path).cloned().unwrap_or_default();
-        let token = match at(&sign_in.token_path) {
-            Value::Text(text) if !text.trim().is_empty() => text,
+        let token = match answer.at_path(&sign_in.token_path) {
+            Some(Value::Text(text)) if !text.trim().is_empty() => text,
             _ => {
                 return Err(
                     "The service answered without a token. Check the settings for signing in."
@@ -883,6 +1153,22 @@ impl Session {
                 )
             }
         };
+        let token = Token::new(origin, &sign_in.header, &sign_in.prefix, None).with(token);
+        self.take_person(Arc::new(token), answer, stay)
+    }
+
+    /// Takes a token and what the service says about its person.
+    pub(crate) fn take_person(
+        &self,
+        token: Arc<Token>,
+        answer: &Value,
+        stay: bool,
+    ) -> Result<(), String> {
+        let loaded = self.0.project.peek();
+        let Some(sign_in) = &loaded.project.sign_in else {
+            return Err("This application has no service for signing in.".into());
+        };
+        let at = |path: &str| answer.at_path(path).cloned().unwrap_or_default();
         let user = if sign_in.user_path.is_empty() {
             Value::Empty
         } else {
@@ -894,24 +1180,19 @@ impl Session {
             at(&sign_in.roles_path)
         };
         let user = person(&user, &roles);
-        let account = token_key(&origin);
-        let secrets = &self.0.services.secrets;
+        self.0.stays.set(stay);
         if stay {
-            let kept = Value::record([
-                ("token", Value::Text(token.clone())),
-                ("user", user.clone()),
-            ]);
-            if let Err(error) = secrets.write(&account, &kept.to_json().to_string()) {
+            if let Err(error) = self.keep_token(&token, &user) {
                 self.say(
                     format!("{error} You will have to sign in again next time."),
                     Tone::Warning,
                 );
             }
         } else {
-            let _ = secrets.forget(&account);
+            let _ = self.0.services.secrets.forget(&token_key(&token.origin));
         }
         self.0.rt.clone().batch(|| {
-            self.take_token(sign_in, origin, &token);
+            *self.0.token.borrow_mut() = Some(token);
             self.0.user.set(user);
             self.forget_rows();
             // The page somebody wanted before; an action may choose another.
@@ -922,12 +1203,34 @@ impl Session {
         Ok(())
     }
 
-    fn take_token(&self, sign_in: &SignIn, origin: String, token: &str) {
-        *self.0.token.borrow_mut() = Some(Token {
-            origin,
-            header: sign_in.header.clone(),
-            value: format!("{}{token}", sign_in.prefix),
-        });
+    fn keep_token(&self, token: &Token, user: &Value) -> Result<(), String> {
+        let mut kept = Record::from([("user".to_string(), user.clone())]);
+        kept.extend(
+            token
+                .kept()
+                .into_iter()
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(name, value)| (name.to_string(), value)),
+        );
+        let text = Value::Record(kept).to_json().to_string();
+        self.0
+            .services
+            .secrets
+            .write(&token_key(&token.origin), &text)
+    }
+
+    /// Whether this is still the token of the person who is signed in.
+    pub(crate) fn is_current(&self, token: &Arc<Token>) -> bool {
+        let now = self.0.token.borrow();
+        now.as_ref().is_some_and(|now| Arc::ptr_eq(now, token))
+    }
+
+    /// Keeps a token that a request renewed: the old one may not work again.
+    pub(crate) fn keep_renewed(&self, token: &Arc<Token>) {
+        if self.0.stays.get() && self.is_current(token) && token.was_renewed() {
+            let user = self.0.user.peek();
+            let _ = self.keep_token(token, &user);
+        }
     }
 
     fn sign_in_again(&self, project: &Project) {
@@ -938,8 +1241,11 @@ impl Session {
             return;
         };
         let kept = serde_json::from_str(&kept).map_or(Value::Empty, Value::from_json);
-        if let (Some(Value::Text(token)), Some(user)) = (kept.field("token"), kept.field("user")) {
-            self.take_token(sign_in, origin, token);
+        let oauth = sign_in.oauth.as_ref();
+        let token = Token::new(origin, &sign_in.header, &sign_in.prefix, oauth).with_kept(&kept);
+        if let (Some(token), Some(user)) = (token, kept.field("user")) {
+            *self.0.token.borrow_mut() = Some(Arc::new(token));
+            self.0.stays.set(true);
             self.0.user.set(user.clone());
         }
     }
@@ -949,6 +1255,7 @@ impl Session {
         if let Some((_, origin)) = Self::token_origin(&loaded.project) {
             let _ = self.0.services.secrets.forget(&token_key(&origin));
         }
+        self.stop_visit();
         self.0.rt.clone().batch(|| {
             *self.0.token.borrow_mut() = None;
             *self.0.wanted_page.borrow_mut() = None;
@@ -1003,6 +1310,9 @@ impl Session {
             source.asked.set(false);
             source.rows.set(Rc::default());
             source.loading.set(true);
+            put(source.total, None);
+            put(source.cut, false);
+            *source.used.borrow_mut() = None;
             put(source.error, String::new());
         }
     }
@@ -1041,6 +1351,7 @@ impl Session {
             return;
         }
         Run::new(self, place.clone(), actions.clone())
+            .from(part.id.clone())
             .item(item)
             .busy(busy)
             .go();
@@ -1051,7 +1362,7 @@ impl Inner {
     fn remembered_bytes(&self) -> Vec<u8> {
         let loaded = self.project.peek();
         let variables = self.variables.borrow();
-        let record: Record = loaded
+        let mut record: Record = loaded
             .project
             .variables
             .iter()
@@ -1061,6 +1372,10 @@ impl Inner {
                 Some((variable.name.clone(), signal.peek()))
             })
             .collect();
+        if !loaded.project.languages.others.is_empty() {
+            let code = self.language.borrow().clone();
+            record.insert(REMEMBERED_LANGUAGE.into(), Value::Text(code));
+        }
         Value::Record(record).to_json().to_string().into_bytes()
     }
 }
@@ -1080,7 +1395,7 @@ impl Drop for Inner {
 /// Losing a remembered filter is no reason to disturb anybody.
 fn write_file(path: &std::path::Path, bytes: &[u8]) {
     if let Some(folder) = path.parent() {
-        let _ = std::fs::create_dir_all(folder);
+        let _ = studio_model::store::private_folder(folder);
     }
     let _ = studio_model::store::write_atomic(path, bytes);
 }
@@ -1096,30 +1411,69 @@ fn secret_key(origin: &str, name: &str) -> String {
     format!("secret {origin} {name}")
 }
 
+fn user_key(address: &str) -> String {
+    format!("user {address}")
+}
+
 fn token_key(origin: &str) -> String {
     format!("sign-in {origin}")
 }
 
 impl MissingSecret {
     fn key(&self) -> String {
-        secret_key(&self.origin, &self.name)
+        if self.is_user {
+            user_key(&self.origin)
+        } else {
+            secret_key(&self.origin, &self.name)
+        }
     }
 }
 
-/// Every key a project asks for: the source, its origin and the name.
-fn secrets_of(project: &Project) -> Vec<(String, String, String)> {
+/// The names of the keys in the headers and the query of a web service.
+fn rest_secrets(rest: &RestSource) -> Vec<String> {
+    let headers = rest
+        .headers
+        .iter()
+        .filter_map(|header| match &header.value {
+            HeaderValue::Secret { secret, .. } => Some(secret.clone()),
+            HeaderValue::Text(_) => None,
+        });
+    let query = rest
+        .operations
+        .iter()
+        .flat_map(|operation| &operation.query)
+        .filter_map(|item| item.secret.clone());
+    headers.chain(query).collect()
+}
+
+/// Everything a project asks the person for.
+fn secrets_of(project: &Project) -> Vec<MissingSecret> {
     let mut found = Vec::new();
     for source in &project.sources {
-        let SourceKind::Rest(rest) = &source.kind else {
-            continue;
+        let mut add = |name: &str, origin: &str, is_user| {
+            found.push(MissingSecret {
+                name: name.into(),
+                source: source.name.clone(),
+                origin: origin.into(),
+                is_user,
+            });
         };
-        let Some(origin) = origin(&rest.base_url) else {
-            continue;
-        };
-        for header in &rest.headers {
-            if let HeaderValue::Secret { secret, .. } = &header.value {
-                found.push((source.name.clone(), origin.clone(), secret.clone()));
+        match &source.kind {
+            SourceKind::Rest(rest) => {
+                if let Some(origin) = origin(&rest.base_url) {
+                    for secret in rest_secrets(rest) {
+                        add(&secret, &origin, false);
+                    }
+                }
             }
+            SourceKind::Database(base) => {
+                let address = base.address();
+                if base.user == DatabaseUser::AskEachPerson {
+                    add("User name", &address, true);
+                }
+                add(&base.password, &address, false);
+            }
+            SourceKind::Table(_) | SourceKind::Sample(_) => {}
         }
     }
     found

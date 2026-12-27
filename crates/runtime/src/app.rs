@@ -9,6 +9,7 @@ use silka::theme::ControlToken;
 use studio_model::{Navigation, Page, PageId, Project};
 
 use crate::actions::Run;
+use crate::live::Wanted;
 use crate::project::LoadedProject;
 use crate::services::Services;
 use crate::session::{put, Mode, Place, Session};
@@ -173,10 +174,14 @@ pub(crate) fn loader(session: &Session) -> View {
     let _ = session.0.wanted_signal.get();
     let ready = session.0.missing.with(Vec::is_empty);
     if !session.is_design() && ready {
+        session.reload_changed();
         let opened = session.newly_opened();
         untracked(|| {
-            while let Some(name) = session.next_wanted() {
-                session.load(&name, |_| {});
+            while let Some(wanted) = session.next_wanted() {
+                match wanted {
+                    Wanted::Source(name) => session.load(&name, |_| {}),
+                    Wanted::Live(live, pause) => session.load_live(&live, pause),
+                }
             }
             if let Some(id) = opened {
                 welcome(session, &id);
@@ -230,6 +235,12 @@ pub fn player(project: LoadedProject) -> App {
 /// [`player`] with other services: for tests, and for a preview that must not
 /// touch the data of the finished application.
 pub fn player_with(project: LoadedProject, services: Services) -> App {
+    player_on(project, services, None)
+}
+
+/// [`player_with`] on a certain page, when it still exists.
+pub fn player_on(project: LoadedProject, services: Services, page: Option<&str>) -> App {
+    let page = page.map(str::to_string);
     let settings = &project.project;
     let window = settings.window.clone();
     let theme = settings.theme.clone();
@@ -263,7 +274,14 @@ pub fn player_with(project: LoadedProject, services: Services) -> App {
     {
         application = application.icon(png);
     }
-    application.provide(move |rt| Session::with_services(rt, project, Mode::Run, services))
+    application.provide(move |rt| {
+        let session = Session::with_services(rt, project, Mode::Run, services);
+        if let Some(page) = page {
+            // A page for other people, or one that is gone: the first one it is.
+            let _ = session.open_page(&page);
+        }
+        session
+    })
 }
 
 /// What a window without a project says.

@@ -47,7 +47,9 @@ fn build(work: &Folder, name: &str, target: Target, options: &Options) -> Vec<Pa
 fn container(image: &str, platform: &str, out: &Path, script: &str) -> String {
     output(
         Command::new("docker")
-            .args(["run", "--rm", "--platform", platform, "-v"])
+            .args(["run", "--rm", "--memory", "1g", "--name"])
+            .arg(format!("silka-studio-test-package-{}", std::process::id()))
+            .args(["--platform", platform, "-v"])
             .arg(format!("{}:/out:ro", out.display()))
             .args(["-e", "DEBIAN_FRONTEND=noninteractive", image])
             .args(["sh", "-ec", script]),
@@ -159,7 +161,8 @@ fn the_windows_program_starts_and_can_be_signed() {
         cat s.exe >/signed.exe
     "#;
     let sign = format!(
-        ": >\"$2\" && exec docker run --rm -v \"$1:/in.exe:ro\" -v \"$2:/signed.exe\" \
+        ": >\"$2\" && exec docker run --rm --memory 1g \
+         --name silka-studio-test-sign-$$ -v \"$1:/in.exe:ro\" -v \"$2:/signed.exe\" \
          -e DEBIAN_FRONTEND=noninteractive debian:trixie sh -ec '{script}'"
     );
     let options = Options {
@@ -185,12 +188,11 @@ fn the_windows_program_starts_and_can_be_signed() {
     };
     let built = make(Output::WindowsZip).unwrap();
     assert_eq!(built.notes, Vec::<String>::new());
-    // The certificate lies behind the project. Until `Pack::open` looks before
-    // it, there must be a clear refusal and not a program without a project.
-    match make(Output::WindowsExe) {
-        Ok(built) => drop(Pack::open(&built.files[0]).unwrap()),
-        Err(error) => assert!(error.to_string().contains(".zip"), "{error}"),
-    }
+    // The certificate lies behind the project, which is still found.
+    let single = make(Output::WindowsExe).unwrap();
+    let pack = Pack::open(&single.files[0]).unwrap();
+    assert_eq!(pack.project().unwrap().name, "Kopi & Teh");
+    fs::copy(&single.files[0], work.join("out/signed.exe")).unwrap();
     let bytes = fs::read(&built.files[0]).unwrap();
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     zip.extract(work.join("out/signed")).unwrap();
@@ -202,6 +204,7 @@ fn the_windows_program_starts_and_can_be_signed() {
         wineboot -i >/dev/null 2>&1
         wine "/out/Kopi & Teh-1.2.3-windows-x64.exe" --self-test
         wine "/out/Kopi & Teh/Kopi & Teh.exe" --self-test
+        wine /out/signed.exe --self-test
         wine "/out/signed/Kopi & Teh/Kopi & Teh.exe" --self-test
         echo finished
     "#;

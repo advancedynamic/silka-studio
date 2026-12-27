@@ -17,13 +17,28 @@ path = "src/bin/silka-player.rs"
 
 [dependencies]
 studio-model.workspace = true
+serde.workspace = true
 serde_json.workspace = true
-silka.workspace = true
+# `testing` drives the player without a window, see `src/remote.rs`.
+silka = { workspace = true, features = ["testing"] }
 # rustls with aws-lc-rs: the combination that builds for all six targets from
 # one Mac. The certificates of the computer are used, so a company with its own
 # authority works.
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-
-[dev-dependencies]
-silka = { workspace = true, features = ["testing"] }
+# Database servers. All three are pure Rust with the same rustls and aws-lc-rs
+# as above, so nothing has to be installed and all six targets still build.
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tokio-postgres = "0.7"
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls", "chrono"] }
+futures-core = "0.3"
+sha2 = "0.10"
+# The language of the computer; the variables of a terminal do not exist for an
+# application that is opened with a click.
+sys-locale = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs", "logging"] }
+rustls-platform-verifier = "0.7"
+rustls-native-certs = "0.8"
