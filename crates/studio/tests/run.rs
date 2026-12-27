@@ -452,14 +452,14 @@ fn a_build_can_be_stopped_between_and_in_the_middle_of_systems() {
     let begun = Arc::new(AtomicBool::new(false));
     let own = begun.clone();
     d.studio.build.build_with(move |order, _| {
-        assert_eq!(order.target, Target::MacArm64, "the second never starts");
+        assert_eq!(order.target, Target::WindowsX64, "the second never starts");
         own.store(true, Ordering::SeqCst);
         while !order.options.cancel.is_cancelled() {
             std::thread::sleep(Duration::from_millis(5));
         }
         Err(BuildError::Cancelled)
     });
-    open_build(&mut d, &[Target::MacArm64, Target::LinuxX64]);
+    open_build(&mut d, &[Target::WindowsX64, Target::LinuxX64]);
     d.studio.start_build();
     until(&mut d, "the start", |_| begun.load(Ordering::SeqCst));
     d.studio.stop_build();
@@ -467,6 +467,8 @@ fn a_build_can_be_stopped_between_and_in_the_middle_of_systems() {
     assert!(matches!(d.studio.build.stage.peek(), Stage::Choosing));
 }
 
+// Only a Mac can build and sign for Macs.
+#[cfg(target_os = "macos")]
 #[test]
 fn signing_is_asked_for_in_full_before_anything_is_built() {
     let mut d = Drive::with("blank");
@@ -532,7 +534,11 @@ fn a_field_that_is_scrolled_away_does_not_get_the_keyboard() {
     let version = d.studio.peek(|p| p.version.clone());
     d.studio.build.build_with(|_, _| Err(BuildError::Cancelled));
     // With every system open the fields are far down the next time.
-    open_build(&mut d, &Target::ALL);
+    let here = Target::ALL.into_iter().filter(|target| {
+        let outputs = target.outputs();
+        outputs.iter().any(|o| o.available_here(*target).is_ok())
+    });
+    open_build(&mut d, &here.collect::<Vec<_>>());
     d.studio.start_build();
     d.wait();
     d.studio.close_dialog();
@@ -542,6 +548,18 @@ fn a_field_that_is_scrolled_away_does_not_get_the_keyboard() {
     assert!(!d.ui_typing());
     d.type_text("7");
     assert_eq!(d.studio.peek(|p| p.version.clone()), version);
+}
+
+/// A screen reader can press what is scrolled away.
+#[test]
+fn a_press_on_something_scrolled_away_does_not_close_the_dialog() {
+    let mut d = Drive::with("blank");
+    // Every system before it is open, which pushes it out of the dialog.
+    open_build(&mut d, &Target::ALL[..5]);
+    d.access_click("Linux on ARM");
+    assert!(matches!(d.studio.dialog.peek(), Some(Dialog::Build)));
+    let form = d.studio.build.form.peek().unwrap();
+    assert!(form.outputs(Target::LinuxArm64).is_some());
 }
 
 #[test]

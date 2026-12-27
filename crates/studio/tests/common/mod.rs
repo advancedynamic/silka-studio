@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use silka::core::access::AccessRole;
+use silka::core::access::{AccessAction, AccessActionRequest, AccessRole};
 use silka::core::input::{KeyCode, Modifiers, NamedKey, PointerButton};
 use silka::paint::{Point, Rect};
 use silka::testing::{png, Headless, Simulator};
@@ -124,6 +124,22 @@ impl Drive {
             self.ui.access_dump()
         );
         self.ui.click_label(label);
+        self.settle();
+    }
+
+    /// A press by a screen reader, which knows the control and not its place.
+    pub fn access_click(&mut self, label: &str) {
+        let tree = self.ui.access_tree();
+        let found = tree.entries().iter().rev().find(|e| {
+            e.node.label.as_deref() == Some(label)
+                && e.node.actions.contains(AccessAction::Click.capability())
+        });
+        let request = AccessActionRequest {
+            target: found.unwrap_or_else(|| panic!("no “{label}” to press")).id,
+            action: AccessAction::Click,
+            value: None,
+        };
+        self.host.access_action(self.ui.ui_mut(), &request);
         self.settle();
     }
 

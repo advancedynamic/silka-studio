@@ -12,7 +12,12 @@ pub fn built_player() -> PathBuf {
         .unwrap();
     assert!(built.success());
     let own = std::env::current_exe().unwrap();
-    own.ancestors().nth(2).unwrap().join("silka-player")
+    // How deep a test program lies below the folder of the profile differs
+    // between versions of Cargo.
+    own.ancestors()
+        .map(|folder| folder.join("silka-player"))
+        .find(|program| program.is_file())
+        .expect("the player lies above the test")
 }
 
 pub struct Player {

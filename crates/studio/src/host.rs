@@ -520,11 +520,7 @@ impl Host {
             AccessAction::Click
                 if silka::widgets::design_surface::apply_access_action(ui.tree(), request) => {}
             AccessAction::Click | AccessAction::ShowContextMenu => {
-                let Some(at) = ui
-                    .tree()
-                    .contains(request.target)
-                    .then(|| ui.tree().bounds(request.target).center())
-                else {
+                let Some(at) = visible_center(ui, request.target) else {
                     return;
                 };
                 let button = if request.action == AccessAction::Click {
@@ -560,4 +556,33 @@ impl Host {
             _ => {}
         }
     }
+}
+
+/// Where a press on `target` lands. A target that is scrolled away comes into
+/// view first: a press where it would be hits something else, and next to a
+/// dialog it closes the dialog.
+fn visible_center(ui: &mut AppRuntime, target: NodeId) -> Option<Point> {
+    if !ui.tree().contains(target) {
+        return None;
+    }
+    let mut moved = false;
+    ui.animate(|tree, _| {
+        moved = scroll_view::scroll_into_view(tree, target, 8.0);
+        if !moved {
+            return Dirty::NONE;
+        }
+        scroll_view::settle(tree);
+        Dirty::LAYOUT | Dirty::PAINT
+    });
+    if moved {
+        ui.frame();
+    }
+    let tree = ui.tree();
+    if !tree.contains(target) {
+        return None;
+    }
+    let at = tree.bounds(target).center();
+    let seen =
+        scroll_view::enclosing(tree, target).is_none_or(|area| tree.bounds(area).contains(at));
+    seen.then_some(at)
 }

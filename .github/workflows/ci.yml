@@ -97,4 +97,4 @@ jobs:
           # Windows runners have no driver we install, so skipping is allowed
           # there. Elsewhere a missing adapter must fail, not pass silently.
           SILKA_REQUIRE_GPU: ${{ (runner.os == 'Windows' && '0') || '1' }}
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast

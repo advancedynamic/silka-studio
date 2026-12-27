@@ -9,6 +9,9 @@
 //! `an_application_described_in_words` asks a real service and has to be told
 //! which one.
 
+// The finished programs are started with tools of macOS and Linux.
+#![cfg(unix)]
+
 mod common;
 #[path = "../../assistant/tests/common/mod.rs"]
 mod fake;

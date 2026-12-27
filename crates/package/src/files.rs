@@ -32,6 +32,7 @@ impl WorkFolder {
         let path = std::env::temp_dir().join(format!("silka-studio-{}", unique()));
         fs::create_dir_all(std::env::temp_dir()).map_err(at(&path))?;
         // The project is in it, and others may use this computer.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut maker = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut maker, 0o700);
