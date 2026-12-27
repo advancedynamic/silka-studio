@@ -1,0 +1,180 @@
+{
+  "id": "overview",
+  "name": "Overview",
+  "icon": "star",
+  "in_menu": true,
+  "needs_sign_in": true,
+  "root": {
+    "id": "overview-root",
+    "kind": "page",
+    "name": "page",
+    "layout": {
+      "width": "fill",
+      "height": "fill",
+      "padding": 6,
+      "gap": 4
+    },
+    "children": [
+      {
+        "id": "overview-header",
+        "kind": "row",
+        "name": "header",
+        "layout": {
+          "width": "fill",
+          "gap": 3,
+          "align": "end",
+          "justify": "space_between"
+        },
+        "children": [
+          {
+            "id": "overview-title",
+            "kind": "heading",
+            "name": "title",
+            "props": {
+              "level": "title1",
+              "text": "Hello {DEFAULT(user.name, \"there\")}"
+            },
+            "layout": {
+              "width": "fill"
+            }
+          }
+        ]
+      },
+      {
+        "id": "overview-grid",
+        "kind": "grid",
+        "name": "grid",
+        "props": {
+          "columns": 4,
+          "min_column_width": 200
+        },
+        "layout": {
+          "width": "fill",
+          "gap": 4
+        },
+        "children": [
+          {
+            "id": "overview-stat",
+            "kind": "stat",
+            "name": "stat",
+            "props": {
+              "format": "integer",
+              "label": "Customers",
+              "value": {
+                "$formula": "customers.count"
+              }
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "overview-stat_2",
+            "kind": "stat",
+            "name": "stat_2",
+            "props": {
+              "format": "integer",
+              "label": "Active customers",
+              "value": {
+                "$formula": "FILTER_COUNT(customers.rows, item.status = \"Active\")"
+              }
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "overview-stat_3",
+            "kind": "stat",
+            "name": "stat_3",
+            "props": {
+              "format": "integer",
+              "label": "Orders",
+              "value": {
+                "$formula": "orders.count"
+              }
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "overview-stat_4",
+            "kind": "stat",
+            "name": "stat_4",
+            "props": {
+              "format": "currency",
+              "label": "Revenue",
+              "value": {
+                "$formula": "SUM(orders.rows.total)"
+              }
+            },
+            "layout": {
+              "width": "fill"
+            }
+          }
+        ]
+      },
+      {
+        "id": "overview-revenue_chart",
+        "kind": "bar_chart",
+        "name": "revenue_chart",
+        "props": {
+          "category": "customer",
+          "format": "currency",
+          "legend": false,
+          "series": [
+            {
+              "field": "total",
+              "title": "Revenue"
+            }
+          ],
+          "source": "orders",
+          "title": "Revenue by order"
+        },
+        "layout": {
+          "width": "fill",
+          "height": 280
+        }
+      },
+      {
+        "id": "overview-order_table",
+        "kind": "table",
+        "name": "order_table",
+        "props": {
+          "columns": [
+            {
+              "field": "date",
+              "format": "date",
+              "title": "Date",
+              "width": 130
+            },
+            {
+              "field": "customer",
+              "title": "Customer"
+            },
+            {
+              "field": "region",
+              "title": "Region"
+            },
+            {
+              "align": "end",
+              "field": "total",
+              "format": "currency",
+              "title": "Total",
+              "width": 130
+            }
+          ],
+          "descending": true,
+          "empty_text": "No orders yet",
+          "sort_by": "date",
+          "source": "orders"
+        },
+        "layout": {
+          "width": "fill",
+          "height": 320
+        }
+      }
+    ]
+  }
+}

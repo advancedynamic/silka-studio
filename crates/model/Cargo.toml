@@ -1,0 +1,22 @@
+[package]
+name = "studio-model"
+description = "The project document: pages, components, data, actions, formulas and undo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+# Without this a number may change in its last digit when a project is opened
+# and saved.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+# The clock and calendar of the user, for TODAY, NOW and DATE_ADD.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Packs: hashes and compression, both pure Rust.
+sha2 = "0.10"
+miniz_oxide = { version = "0.8", features = ["with-alloc"] }

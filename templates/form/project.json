@@ -1,0 +1,90 @@
+{
+  "format": 1,
+  "id": "com.example.form",
+  "name": "Form",
+  "version": "1.0.0",
+  "theme": {
+    "preset": "cupertino",
+    "appearance": "system"
+  },
+  "window": {
+    "width": 1100,
+    "height": 720,
+    "min_width": 640,
+    "min_height": 420,
+    "resizable": true
+  },
+  "start_page": "home",
+  "navigation": "tabs",
+  "currency": "$",
+  "variables": [],
+  "sources": [
+    {
+      "name": "answers",
+      "kind": {
+        "table": {
+          "table": "answers"
+        }
+      },
+      "key_field": "id",
+      "fields": [
+        {
+          "name": "name",
+          "title": "Name",
+          "kind": "text",
+          "required": true
+        },
+        {
+          "name": "email",
+          "title": "Email",
+          "kind": "text",
+          "required": true
+        },
+        {
+          "name": "rating",
+          "title": "Rating",
+          "kind": "text"
+        },
+        {
+          "name": "message",
+          "title": "Message",
+          "kind": "text"
+        },
+        {
+          "name": "contact",
+          "title": "May contact",
+          "kind": "yes_no"
+        },
+        {
+          "name": "sent",
+          "title": "Sent",
+          "kind": "date"
+        }
+      ],
+      "sample_rows": [
+        {
+          "contact": true,
+          "email": "ana@example.com",
+          "id": 1,
+          "message": "Easy to use.",
+          "name": "Ana Putri",
+          "rating": "Very good",
+          "sent": "2026-01-12"
+        },
+        {
+          "contact": false,
+          "email": "ben@example.com",
+          "id": 2,
+          "message": "More colors, please.",
+          "name": "Ben Carter",
+          "rating": "Good",
+          "sent": "2026-01-14"
+        }
+      ]
+    }
+  ],
+  "pages": [
+    "home",
+    "answers"
+  ]
+}

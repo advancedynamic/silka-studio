@@ -1,0 +1,172 @@
+{
+  "id": "sign-in",
+  "name": "Sign in",
+  "icon": "user",
+  "in_menu": false,
+  "root": {
+    "id": "sign-in-root",
+    "kind": "page",
+    "name": "page",
+    "layout": {
+      "width": "fill",
+      "height": "fill",
+      "padding": 6,
+      "gap": 4,
+      "align": "center",
+      "justify": "center"
+    },
+    "children": [
+      {
+        "id": "sign-in-sign_in_form",
+        "kind": "card",
+        "name": "sign_in_form",
+        "props": {
+          "subtitle": "Sign in to continue.",
+          "title": "Welcome back"
+        },
+        "layout": {
+          "width": "fill",
+          "max_width": 400,
+          "padding": 6,
+          "gap": 4
+        },
+        "children": [
+          {
+            "id": "sign-in-address_hint",
+            "kind": "alert",
+            "name": "address_hint",
+            "props": {
+              "text": "The address for signing in is still an example. Enter yours under Data, account, then remove this notice.",
+              "title": "Connect your own service"
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "sign-in-email",
+            "kind": "text_field",
+            "name": "email",
+            "props": {
+              "label": "Email",
+              "mode": "email",
+              "required": true
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "sign-in-password",
+            "kind": "text_field",
+            "name": "password",
+            "props": {
+              "label": "Password",
+              "mode": "password",
+              "required": true
+            },
+            "layout": {
+              "width": "fill"
+            },
+            "events": {
+              "submit": [
+                {
+                  "do": "validate_form",
+                  "form": "sign-in-sign_in_form"
+                },
+                {
+                  "do": "sign_in",
+                  "input": {
+                    "email": {
+                      "$formula": "email.value"
+                    },
+                    "password": {
+                      "$formula": "password.value"
+                    }
+                  },
+                  "stay": {
+                    "$formula": "stay.value"
+                  },
+                  "on_error": [
+                    {
+                      "do": "show_message",
+                      "text": "Signing in did not work: {result}",
+                      "tone": "error"
+                    }
+                  ]
+                },
+                {
+                  "do": "clear_form",
+                  "form": "sign-in-sign_in_form"
+                },
+                {
+                  "do": "go_to_page",
+                  "page": "overview"
+                }
+              ]
+            }
+          },
+          {
+            "id": "sign-in-stay",
+            "kind": "checkbox",
+            "name": "stay",
+            "props": {
+              "label": "Stay signed in"
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "sign-in-sign_in_button",
+            "kind": "button",
+            "name": "sign_in_button",
+            "props": {
+              "label": "Sign in"
+            },
+            "layout": {
+              "width": "fill"
+            },
+            "events": {
+              "click": [
+                {
+                  "do": "validate_form",
+                  "form": "sign-in-sign_in_form"
+                },
+                {
+                  "do": "sign_in",
+                  "input": {
+                    "email": {
+                      "$formula": "email.value"
+                    },
+                    "password": {
+                      "$formula": "password.value"
+                    }
+                  },
+                  "stay": {
+                    "$formula": "stay.value"
+                  },
+                  "on_error": [
+                    {
+                      "do": "show_message",
+                      "text": "Signing in did not work: {result}",
+                      "tone": "error"
+                    }
+                  ]
+                },
+                {
+                  "do": "clear_form",
+                  "form": "sign-in-sign_in_form"
+                },
+                {
+                  "do": "go_to_page",
+                  "page": "overview"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

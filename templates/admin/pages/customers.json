@@ -1,0 +1,412 @@
+{
+  "id": "customers",
+  "name": "Customers",
+  "icon": "heart",
+  "in_menu": true,
+  "needs_sign_in": true,
+  "root": {
+    "id": "customers-root",
+    "kind": "page",
+    "name": "page",
+    "layout": {
+      "width": "fill",
+      "height": "fill",
+      "padding": 6,
+      "gap": 4
+    },
+    "children": [
+      {
+        "id": "customers-header",
+        "kind": "row",
+        "name": "header",
+        "layout": {
+          "width": "fill",
+          "gap": 3,
+          "align": "end",
+          "justify": "space_between"
+        },
+        "children": [
+          {
+            "id": "customers-title",
+            "kind": "heading",
+            "name": "title",
+            "props": {
+              "level": "title1",
+              "text": "Customers"
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "customers-search",
+            "kind": "text_field",
+            "name": "search",
+            "props": {
+              "label": "Search",
+              "mode": "search",
+              "placeholder": "Name, email or phone"
+            },
+            "layout": {
+              "width": 260
+            }
+          },
+          {
+            "id": "customers-new_button",
+            "kind": "button",
+            "name": "new_button",
+            "props": {
+              "icon": "plus",
+              "label": "New customer"
+            },
+            "events": {
+              "click": [
+                {
+                  "do": "select_record",
+                  "source": "customers",
+                  "record": null
+                },
+                {
+                  "do": "clear_form",
+                  "form": "customers-customer_dialog"
+                },
+                {
+                  "do": "open_dialog",
+                  "dialog": "customers-customer_dialog"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "customers-customer_table",
+        "kind": "table",
+        "name": "customer_table",
+        "props": {
+          "columns": [
+            {
+              "field": "name",
+              "title": "Name"
+            },
+            {
+              "field": "email",
+              "title": "Email"
+            },
+            {
+              "field": "phone",
+              "title": "Phone"
+            },
+            {
+              "badge": true,
+              "field": "status",
+              "title": "Status",
+              "width": 120
+            },
+            {
+              "field": "since",
+              "format": "date",
+              "title": "Customer since",
+              "width": 140
+            }
+          ],
+          "empty_text": "No customers found",
+          "search": {
+            "$formula": "search.value"
+          },
+          "source": "customers"
+        },
+        "layout": {
+          "width": "fill",
+          "height": 320
+        },
+        "events": {
+          "open": [
+            {
+              "do": "clear_form",
+              "form": "customers-customer_dialog"
+            },
+            {
+              "do": "open_dialog",
+              "dialog": "customers-customer_dialog"
+            }
+          ]
+        }
+      },
+      {
+        "id": "customers-row_buttons",
+        "kind": "row",
+        "name": "row_buttons",
+        "layout": {
+          "width": "fill",
+          "gap": 3,
+          "align": "center"
+        },
+        "children": [
+          {
+            "id": "customers-edit_button",
+            "kind": "button",
+            "name": "edit_button",
+            "props": {
+              "label": "Edit",
+              "variant": "secondary"
+            },
+            "events": {
+              "click": [
+                {
+                  "do": "clear_form",
+                  "form": "customers-customer_dialog"
+                },
+                {
+                  "do": "open_dialog",
+                  "dialog": "customers-customer_dialog"
+                }
+              ]
+            },
+            "enabled_when": "NOT(EMPTY(customers.selected))"
+          },
+          {
+            "id": "customers-delete_button",
+            "kind": "button",
+            "name": "delete_button",
+            "props": {
+              "icon": "trash",
+              "label": "Delete",
+              "variant": "destructive"
+            },
+            "events": {
+              "click": [
+                {
+                  "do": "confirm",
+                  "title": "Delete {customers.selected.name}?",
+                  "text": "This cannot be undone.",
+                  "confirm_label": "Delete",
+                  "cancel_label": "Keep",
+                  "danger": true,
+                  "then": [
+                    {
+                      "do": "delete_record",
+                      "source": "customers",
+                      "key": {
+                        "$formula": "customers.selected.id"
+                      }
+                    },
+                    {
+                      "do": "show_message",
+                      "text": "The customer was deleted.",
+                      "tone": "success"
+                    }
+                  ],
+                  "otherwise": []
+                }
+              ]
+            },
+            "visible_when": "CONTAINS(user.roles, \"admin\")",
+            "enabled_when": "NOT(EMPTY(customers.selected))"
+          }
+        ]
+      },
+      {
+        "id": "customers-customer_dialog",
+        "kind": "dialog",
+        "name": "customer_dialog",
+        "props": {
+          "title": "{IF(EMPTY(customers.selected), \"New customer\", \"Edit customer\")}"
+        },
+        "layout": {
+          "gap": 4
+        },
+        "children": [
+          {
+            "id": "customers-customer_name",
+            "kind": "text_field",
+            "name": "customer_name",
+            "props": {
+              "label": "Name",
+              "required": true,
+              "value": {
+                "$formula": "customers.selected.name"
+              }
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "customers-customer_email",
+            "kind": "text_field",
+            "name": "customer_email",
+            "props": {
+              "label": "Email",
+              "mode": "email",
+              "required": true,
+              "value": {
+                "$formula": "customers.selected.email"
+              }
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "customers-customer_phone",
+            "kind": "text_field",
+            "name": "customer_phone",
+            "props": {
+              "label": "Phone",
+              "mode": "phone",
+              "value": {
+                "$formula": "customers.selected.phone"
+              }
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "customers-customer_status",
+            "kind": "select",
+            "name": "customer_status",
+            "props": {
+              "label": "Status",
+              "options": [
+                "Active",
+                "Paused",
+                "Closed"
+              ],
+              "required": true,
+              "value": {
+                "$formula": "DEFAULT(customers.selected.status, \"Active\")"
+              }
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "customers-customer_since",
+            "kind": "date_picker",
+            "name": "customer_since",
+            "props": {
+              "label": "Customer since",
+              "value": {
+                "$formula": "DEFAULT(customers.selected.since, TODAY())"
+              }
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "customers-dialog_buttons",
+            "kind": "row",
+            "name": "dialog_buttons",
+            "layout": {
+              "width": "fill",
+              "gap": 3,
+              "align": "center",
+              "justify": "end"
+            },
+            "children": [
+              {
+                "id": "customers-cancel_button",
+                "kind": "button",
+                "name": "cancel_button",
+                "props": {
+                  "label": "Cancel",
+                  "variant": "secondary"
+                },
+                "events": {
+                  "click": [
+                    {
+                      "do": "close_dialog",
+                      "dialog": "customers-customer_dialog"
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "customers-save_button",
+                "kind": "button",
+                "name": "save_button",
+                "props": {
+                  "label": "Save"
+                },
+                "events": {
+                  "click": [
+                    {
+                      "do": "validate_form",
+                      "form": "customers-customer_dialog"
+                    },
+                    {
+                      "do": "if",
+                      "when": "EMPTY(customers.selected)",
+                      "then": [
+                        {
+                          "do": "create_record",
+                          "source": "customers",
+                          "values": {
+                            "email": {
+                              "$formula": "customer_email.value"
+                            },
+                            "name": {
+                              "$formula": "customer_name.value"
+                            },
+                            "phone": {
+                              "$formula": "customer_phone.value"
+                            },
+                            "since": {
+                              "$formula": "customer_since.value"
+                            },
+                            "status": {
+                              "$formula": "customer_status.value"
+                            }
+                          }
+                        }
+                      ],
+                      "otherwise": [
+                        {
+                          "do": "update_record",
+                          "source": "customers",
+                          "key": {
+                            "$formula": "customers.selected.id"
+                          },
+                          "values": {
+                            "email": {
+                              "$formula": "customer_email.value"
+                            },
+                            "name": {
+                              "$formula": "customer_name.value"
+                            },
+                            "phone": {
+                              "$formula": "customer_phone.value"
+                            },
+                            "since": {
+                              "$formula": "customer_since.value"
+                            },
+                            "status": {
+                              "$formula": "customer_status.value"
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "do": "close_dialog",
+                      "dialog": "customers-customer_dialog"
+                    },
+                    {
+                      "do": "show_message",
+                      "text": "{customer_name.value} was saved.",
+                      "tone": "success"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

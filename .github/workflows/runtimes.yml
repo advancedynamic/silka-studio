@@ -1,0 +1,134 @@
+# Builds the player for all six targets, each on its own kind of machine, and
+# runs its self-test there.
+#
+# Start it by hand to get the players as artifacts. A tag such as v0.1.0 also
+# attaches them to that release, where the Studio downloads them from:
+#
+#   silka-player-<target>[.exe]     for example silka-player-windows-x64.exe
+#   SHA256SUMS                      one line per file, readable by sha256sum -c
+#
+# Every job calls the same script a developer uses, so there is one place that
+# knows how a player is built and checked.
+
+name: Runtimes
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  SILKA_REPOSITORY: ${{ vars.SILKA_REPOSITORY || 'galihlasahido/silka' }}
+  SILKA_REF: ${{ vars.SILKA_REF || 'studio-components' }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: silka-studio
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: mac-arm64, runner: macos-15 }
+          - { target: mac-x64, runner: macos-15-intel }
+          - { target: windows-x64, runner: windows-2025 }
+          - { target: windows-arm64, runner: windows-11-arm }
+          # The script builds these in Debian 11, so the runner's own, newer
+          # glibc does not matter.
+          - { target: linux-x64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: silka-studio
+          persist-credentials: false
+      - uses: ./silka-studio/.github/actions/checkout-silka
+        with:
+          repository: ${{ env.SILKA_REPOSITORY }}
+          ref: ${{ env.SILKA_REF }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # The Studio asks for the release of its own version, so a tag that says
+      # something else would publish players nobody finds.
+      - name: The tag must match the version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version"
+            exit 1
+          fi
+
+      - name: Build, check and run
+        run: scripts/build-runtimes.sh --self-test ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: silka-studio/runtimes/${{ matrix.target }}/
+          if-no-files-found: error
+
+  collect:
+    name: checksums
+    needs: build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: players
+      # Files of a release share one folder, so the target goes into the name.
+      - name: Name the files and write the checksums
+        run: |
+          mkdir release
+          for target in mac-arm64 mac-x64 windows-x64 windows-arm64 linux-x64 linux-arm64; do
+            case "$target" in windows-*) exe=.exe ;; *) exe= ;; esac
+            cp "players/$target/silka-player$exe" "release/silka-player-$target$exe"
+          done
+          cd release
+          sha256sum silka-player-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: release/
+
+  publish:
+    name: attach to the release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: collect
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: release
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd release && sha256sum -c SHA256SUMS)
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          gh release upload "$GITHUB_REF_NAME" release/* --clobber

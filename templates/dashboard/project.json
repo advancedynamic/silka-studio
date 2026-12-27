@@ -1,0 +1,157 @@
+{
+  "format": 1,
+  "id": "com.example.dashboard",
+  "name": "Dashboard",
+  "version": "1.0.0",
+  "theme": {
+    "preset": "cupertino",
+    "appearance": "system"
+  },
+  "window": {
+    "width": 1100,
+    "height": 720,
+    "min_width": 640,
+    "min_height": 420,
+    "resizable": true
+  },
+  "start_page": "home",
+  "navigation": "none",
+  "currency": "$",
+  "variables": [
+    {
+      "name": "region",
+      "kind": "text",
+      "initial": "All",
+      "remember": true
+    }
+  ],
+  "sources": [
+    {
+      "name": "months",
+      "kind": {
+        "sample": {
+          "rows": [
+            {
+              "costs": 8100,
+              "month": "Jan",
+              "sales": 12400
+            },
+            {
+              "costs": 8600,
+              "month": "Feb",
+              "sales": 13900
+            },
+            {
+              "costs": 9200,
+              "month": "Mar",
+              "sales": 13100
+            },
+            {
+              "costs": 9900,
+              "month": "Apr",
+              "sales": 16800
+            },
+            {
+              "costs": 10400,
+              "month": "May",
+              "sales": 18200
+            },
+            {
+              "costs": 11300,
+              "month": "Jun",
+              "sales": 21500
+            }
+          ]
+        }
+      },
+      "key_field": "month",
+      "fields": [
+        {
+          "name": "month",
+          "title": "Month",
+          "kind": "text"
+        },
+        {
+          "name": "sales",
+          "title": "Sales",
+          "kind": "number"
+        },
+        {
+          "name": "costs",
+          "title": "Costs",
+          "kind": "number"
+        }
+      ]
+    },
+    {
+      "name": "orders",
+      "kind": {
+        "sample": {
+          "rows": [
+            {
+              "customer": "Ana Putri",
+              "date": "2026-05-28",
+              "id": 1001,
+              "region": "Asia",
+              "total": 420
+            },
+            {
+              "customer": "Ben Carter",
+              "date": "2026-05-30",
+              "id": 1002,
+              "region": "America",
+              "total": 189.5
+            },
+            {
+              "customer": "Chen Wei",
+              "date": "2026-06-02",
+              "id": 1003,
+              "region": "Asia",
+              "total": 960
+            },
+            {
+              "customer": "Elif Demir",
+              "date": "2026-06-03",
+              "id": 1004,
+              "region": "Europe",
+              "total": 75.25
+            },
+            {
+              "customer": "Lars Berg",
+              "date": "2026-06-05",
+              "id": 1005,
+              "region": "Europe",
+              "total": 310
+            }
+          ]
+        }
+      },
+      "key_field": "id",
+      "fields": [
+        {
+          "name": "date",
+          "title": "Date",
+          "kind": "date"
+        },
+        {
+          "name": "customer",
+          "title": "Customer",
+          "kind": "text"
+        },
+        {
+          "name": "region",
+          "title": "Region",
+          "kind": "text"
+        },
+        {
+          "name": "total",
+          "title": "Total",
+          "kind": "number"
+        }
+      ]
+    }
+  ],
+  "pages": [
+    "home"
+  ]
+}

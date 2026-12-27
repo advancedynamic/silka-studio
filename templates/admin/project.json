@@ -1,0 +1,235 @@
+{
+  "format": 1,
+  "id": "com.example.admin",
+  "name": "Admin",
+  "version": "1.0.0",
+  "theme": {
+    "preset": "cupertino",
+    "appearance": "system"
+  },
+  "window": {
+    "width": 1100,
+    "height": 720,
+    "min_width": 640,
+    "min_height": 420,
+    "resizable": true
+  },
+  "start_page": "overview",
+  "navigation": "sidebar",
+  "currency": "$",
+  "variables": [],
+  "sources": [
+    {
+      "name": "account",
+      "kind": {
+        "rest": {
+          "base_url": "https://api.example.com",
+          "headers": [],
+          "operations": [
+            {
+              "name": "Sign in",
+              "purpose": "other",
+              "method": "POST",
+              "path": "/sign-in",
+              "body": {
+                "email": {
+                  "$formula": "input.email"
+                },
+                "password": {
+                  "$formula": "input.password"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "key_field": "id"
+    },
+    {
+      "name": "customers",
+      "kind": {
+        "table": {
+          "table": "customers"
+        }
+      },
+      "key_field": "id",
+      "fields": [
+        {
+          "name": "name",
+          "title": "Name",
+          "kind": "text",
+          "required": true
+        },
+        {
+          "name": "email",
+          "title": "Email",
+          "kind": "text",
+          "required": true
+        },
+        {
+          "name": "phone",
+          "title": "Phone",
+          "kind": "text"
+        },
+        {
+          "name": "status",
+          "title": "Status",
+          "kind": "text",
+          "required": true
+        },
+        {
+          "name": "since",
+          "title": "Customer since",
+          "kind": "date"
+        }
+      ],
+      "sample_rows": [
+        {
+          "email": "ana@example.com",
+          "id": 1,
+          "name": "Ana Putri",
+          "phone": "555 0101",
+          "since": "2025-03-02",
+          "status": "Active"
+        },
+        {
+          "email": "ben@example.com",
+          "id": 2,
+          "name": "Ben Carter",
+          "phone": "555 0102",
+          "since": "2025-06-18",
+          "status": "Active"
+        },
+        {
+          "email": "chen@example.com",
+          "id": 3,
+          "name": "Chen Wei",
+          "phone": "555 0103",
+          "since": "2025-11-27",
+          "status": "Paused"
+        }
+      ]
+    },
+    {
+      "name": "orders",
+      "kind": {
+        "sample": {
+          "rows": [
+            {
+              "customer": "Ana Putri",
+              "date": "2026-05-28",
+              "id": 1001,
+              "region": "Asia",
+              "total": 420
+            },
+            {
+              "customer": "Ben Carter",
+              "date": "2026-05-30",
+              "id": 1002,
+              "region": "America",
+              "total": 189.5
+            },
+            {
+              "customer": "Chen Wei",
+              "date": "2026-06-02",
+              "id": 1003,
+              "region": "Asia",
+              "total": 960
+            },
+            {
+              "customer": "Elif Demir",
+              "date": "2026-06-03",
+              "id": 1004,
+              "region": "Europe",
+              "total": 75.25
+            },
+            {
+              "customer": "Lars Berg",
+              "date": "2026-06-05",
+              "id": 1005,
+              "region": "Europe",
+              "total": 310
+            }
+          ]
+        }
+      },
+      "key_field": "id",
+      "fields": [
+        {
+          "name": "date",
+          "title": "Date",
+          "kind": "date"
+        },
+        {
+          "name": "customer",
+          "title": "Customer",
+          "kind": "text"
+        },
+        {
+          "name": "region",
+          "title": "Region",
+          "kind": "text"
+        },
+        {
+          "name": "total",
+          "title": "Total",
+          "kind": "number"
+        }
+      ]
+    },
+    {
+      "name": "team",
+      "kind": {
+        "sample": {
+          "rows": [
+            {
+              "id": 1,
+              "name": "Dewi Lestari",
+              "role": "admin"
+            },
+            {
+              "id": 2,
+              "name": "Omar Haddad",
+              "role": "editor"
+            },
+            {
+              "id": 3,
+              "name": "Sofia Rossi",
+              "role": "viewer"
+            }
+          ]
+        }
+      },
+      "key_field": "id",
+      "fields": [
+        {
+          "name": "name",
+          "title": "Name",
+          "kind": "text"
+        },
+        {
+          "name": "role",
+          "title": "Role",
+          "kind": "text"
+        }
+      ]
+    }
+  ],
+  "sign_in": {
+    "source": "account",
+    "operation": "Sign in",
+    "token_path": "token",
+    "user_path": "user",
+    "roles_path": "user.roles",
+    "page": "sign-in",
+    "header": "Authorization",
+    "prefix": "Bearer "
+  },
+  "pages": [
+    "overview",
+    "customers",
+    "team",
+    "account",
+    "sign-in"
+  ]
+}

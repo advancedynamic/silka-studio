@@ -1,0 +1,100 @@
+# Formatting, lints and tests on the three systems.
+#
+# While silka is a path dependency, the repository variables SILKA_REPOSITORY
+# and SILKA_REF choose which silka is used; the defaults are below.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+  SILKA_REPOSITORY: ${{ vars.SILKA_REPOSITORY || 'galihlasahido/silka' }}
+  SILKA_REF: ${{ vars.SILKA_REF || 'studio-components' }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: silka-studio
+
+jobs:
+  lint:
+    name: fmt, clippy and scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: silka-studio
+          persist-credentials: false
+      - uses: ./silka-studio/.github/actions/checkout-silka
+        with:
+          repository: ${{ env.SILKA_REPOSITORY }}
+          ref: ${{ env.SILKA_REF }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: silka-studio
+      - name: Install Linux packages
+        run: |
+          sudo apt-get update
+          sed -e '/^#/d' -e '/^$/d' scripts/linux/packages.txt |
+            xargs sudo apt-get install -y --no-install-recommends pkg-config wayland-protocols
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: shellcheck scripts/*.sh
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: silka-studio
+          persist-credentials: false
+      - uses: ./silka-studio/.github/actions/checkout-silka
+        with:
+          repository: ${{ env.SILKA_REPOSITORY }}
+          ref: ${{ env.SILKA_REF }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: silka-studio
+
+      # lavapipe draws without a graphics card, so tests that render really do.
+      - name: Install Linux packages and a software graphics driver
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sed -e '/^#/d' -e '/^$/d' scripts/linux/packages.txt |
+            xargs sudo apt-get install -y --no-install-recommends pkg-config wayland-protocols mesa-vulkan-drivers
+          driver="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' | head -1)"
+          test -n "$driver"
+          echo "VK_ICD_FILENAMES=$driver" >> "$GITHUB_ENV"
+          echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
+
+      - name: Test
+        env:
+          # Windows runners have no driver we install, so skipping is allowed
+          # there. Elsewhere a missing adapter must fail, not pass silently.
+          SILKA_REQUIRE_GPU: ${{ (runner.os == 'Windows' && '0') || '1' }}
+        run: cargo test --workspace

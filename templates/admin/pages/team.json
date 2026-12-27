@@ -1,0 +1,81 @@
+{
+  "id": "team",
+  "name": "Team",
+  "icon": "user",
+  "in_menu": true,
+  "needs_sign_in": true,
+  "roles": [
+    "admin"
+  ],
+  "root": {
+    "id": "team-root",
+    "kind": "page",
+    "name": "page",
+    "layout": {
+      "width": "fill",
+      "height": "fill",
+      "padding": 6,
+      "gap": 4
+    },
+    "children": [
+      {
+        "id": "team-header",
+        "kind": "row",
+        "name": "header",
+        "layout": {
+          "width": "fill",
+          "gap": 3,
+          "align": "end",
+          "justify": "space_between"
+        },
+        "children": [
+          {
+            "id": "team-title",
+            "kind": "heading",
+            "name": "title",
+            "props": {
+              "level": "title1",
+              "text": "Team"
+            },
+            "layout": {
+              "width": "fill"
+            }
+          }
+        ]
+      },
+      {
+        "id": "team-team_text",
+        "kind": "text",
+        "name": "team_text",
+        "props": {
+          "color": "secondary_label",
+          "text": "Only people with the role admin see this page."
+        }
+      },
+      {
+        "id": "team-team_table",
+        "kind": "table",
+        "name": "team_table",
+        "props": {
+          "columns": [
+            {
+              "field": "name",
+              "title": "Name"
+            },
+            {
+              "badge": true,
+              "field": "role",
+              "title": "Role"
+            }
+          ],
+          "empty_text": "Nobody here yet",
+          "source": "team"
+        },
+        "layout": {
+          "width": "fill",
+          "height": 320
+        }
+      }
+    ]
+  }
+}

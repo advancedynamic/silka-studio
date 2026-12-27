@@ -1,0 +1,19 @@
+[package]
+name = "studio-runtime"
+description = "Shows and runs a project: on the Studio canvas and as the finished application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+studio-model.workspace = true
+serde_json.workspace = true
+silka.workspace = true
+
+[dev-dependencies]
+silka = { workspace = true, features = ["testing"] }

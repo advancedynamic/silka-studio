@@ -1,0 +1,101 @@
+{
+  "id": "account",
+  "name": "Account",
+  "icon": "info",
+  "in_menu": true,
+  "needs_sign_in": true,
+  "root": {
+    "id": "account-root",
+    "kind": "page",
+    "name": "page",
+    "layout": {
+      "width": "fill",
+      "height": "fill",
+      "padding": 6,
+      "gap": 4
+    },
+    "children": [
+      {
+        "id": "account-header",
+        "kind": "row",
+        "name": "header",
+        "layout": {
+          "width": "fill",
+          "gap": 3,
+          "align": "end",
+          "justify": "space_between"
+        },
+        "children": [
+          {
+            "id": "account-title",
+            "kind": "heading",
+            "name": "title",
+            "props": {
+              "level": "title1",
+              "text": "Account"
+            },
+            "layout": {
+              "width": "fill"
+            }
+          }
+        ]
+      },
+      {
+        "id": "account-account_card",
+        "kind": "card",
+        "name": "account_card",
+        "props": {
+          "title": "Your account"
+        },
+        "layout": {
+          "width": "fill",
+          "max_width": 480,
+          "padding": 5,
+          "gap": 3
+        },
+        "children": [
+          {
+            "id": "account-account_name",
+            "kind": "text",
+            "name": "account_name",
+            "props": {
+              "text": "Name: {user.name}"
+            }
+          },
+          {
+            "id": "account-account_email",
+            "kind": "text",
+            "name": "account_email",
+            "props": {
+              "text": "Email: {user.email}"
+            }
+          },
+          {
+            "id": "account-account_roles",
+            "kind": "text",
+            "name": "account_roles",
+            "props": {
+              "text": "Roles: {DEFAULT(user.roles, \"none\")}"
+            }
+          },
+          {
+            "id": "account-sign_out_button",
+            "kind": "button",
+            "name": "sign_out_button",
+            "props": {
+              "label": "Sign out",
+              "variant": "secondary"
+            },
+            "events": {
+              "click": [
+                {
+                  "do": "sign_out"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

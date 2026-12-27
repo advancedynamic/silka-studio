@@ -1,0 +1,25 @@
+{
+  "format": 1,
+  "id": "com.example.blank",
+  "name": "Blank",
+  "version": "1.0.0",
+  "theme": {
+    "preset": "cupertino",
+    "appearance": "system"
+  },
+  "window": {
+    "width": 1100,
+    "height": 720,
+    "min_width": 640,
+    "min_height": 420,
+    "resizable": true
+  },
+  "start_page": "home",
+  "navigation": "sidebar",
+  "currency": "$",
+  "variables": [],
+  "sources": [],
+  "pages": [
+    "home"
+  ]
+}

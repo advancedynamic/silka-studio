@@ -1,0 +1,30 @@
+name: Check out silka
+description: >
+  Puts silka next to the Studio while Cargo.toml refers to it as ../silka.
+  Does nothing once silka is a git dependency. Expects the Studio itself to be
+  checked out in the folder silka-studio.
+
+inputs:
+  repository:
+    description: The silka repository
+    required: true
+  ref:
+    description: The branch, tag or commit of silka
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - id: find
+      shell: bash
+      run: |
+        if grep -Eq '^silka = .*path' silka-studio/Cargo.toml; then
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+        fi
+    - if: steps.find.outputs.needed == 'true'
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ inputs.repository }}
+        ref: ${{ inputs.ref }}
+        path: silka
+        persist-credentials: false

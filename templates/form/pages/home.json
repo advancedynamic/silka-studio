@@ -1,0 +1,153 @@
+{
+  "id": "home",
+  "name": "Feedback",
+  "icon": "star",
+  "in_menu": true,
+  "root": {
+    "id": "home-root",
+    "kind": "page",
+    "name": "page",
+    "layout": {
+      "width": "fill",
+      "height": "fill",
+      "padding": 6,
+      "gap": 4,
+      "align": "center"
+    },
+    "children": [
+      {
+        "id": "home-feedback_form",
+        "kind": "card",
+        "name": "feedback_form",
+        "props": {
+          "subtitle": "It takes less than a minute.",
+          "title": "Your feedback"
+        },
+        "layout": {
+          "width": "fill",
+          "max_width": 560,
+          "padding": 6,
+          "gap": 4
+        },
+        "children": [
+          {
+            "id": "home-name",
+            "kind": "text_field",
+            "name": "name",
+            "props": {
+              "label": "Name",
+              "required": true
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "home-email",
+            "kind": "text_field",
+            "name": "email",
+            "props": {
+              "label": "Email",
+              "mode": "email",
+              "placeholder": "you@example.com",
+              "required": true
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "home-rating",
+            "kind": "radio",
+            "name": "rating",
+            "props": {
+              "direction": "horizontal",
+              "label": "How do you like it?",
+              "options": [
+                "Very good",
+                "Good",
+                "Not so good"
+              ],
+              "value": "Good"
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "home-message",
+            "kind": "text_area",
+            "name": "message",
+            "props": {
+              "label": "What should we improve?",
+              "max_length": 1000
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "home-contact",
+            "kind": "checkbox",
+            "name": "contact",
+            "props": {
+              "label": "You may contact me about this"
+            },
+            "layout": {
+              "width": "fill"
+            }
+          },
+          {
+            "id": "home-send_button",
+            "kind": "button",
+            "name": "send_button",
+            "props": {
+              "label": "Send"
+            },
+            "events": {
+              "click": [
+                {
+                  "do": "validate_form",
+                  "form": "home-feedback_form"
+                },
+                {
+                  "do": "create_record",
+                  "source": "answers",
+                  "values": {
+                    "contact": {
+                      "$formula": "contact.value"
+                    },
+                    "email": {
+                      "$formula": "email.value"
+                    },
+                    "message": {
+                      "$formula": "message.value"
+                    },
+                    "name": {
+                      "$formula": "name.value"
+                    },
+                    "rating": {
+                      "$formula": "rating.value"
+                    },
+                    "sent": {
+                      "$formula": "TODAY()"
+                    }
+                  }
+                },
+                {
+                  "do": "clear_form",
+                  "form": "home-feedback_form"
+                },
+                {
+                  "do": "show_message",
+                  "text": "Thank you! Your answer was saved.",
+                  "tone": "success"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
