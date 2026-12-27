@@ -14,6 +14,7 @@ studio-model = { path = "crates/model" }
 studio-runtime = { path = "crates/runtime" }
 studio-export = { path = "crates/export" }
 studio-package = { path = "crates/package" }
+studio-assistant = { path = "crates/assistant" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 

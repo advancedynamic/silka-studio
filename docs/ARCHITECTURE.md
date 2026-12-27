@@ -14,6 +14,7 @@ developer tools.
 | `studio-runtime` | document → silka views; state, data sources, actions; the `silka-player` binary | yes |
 | `studio-package` | player + project → `.app`, `.dmg`, `.exe`, `.zip`, `.deb`, `.tar.gz` | no |
 | `studio-export` | document → a readable Rust project, for developers | no |
+| `studio-assistant` | a request in plain words → checked edits, through an AI service the user chose | no |
 | `silka-studio` | the application the user works in | yes |
 
 ## Project on disk
@@ -213,6 +214,28 @@ which the canvas shows instead of calling out (`DataSource::design_rows`). Rows 
 plain values, never formulas. Names of tables and their fields must pass
 `source::is_table_name`; SQL uses no other text as a name.
 
+**Databases.** `Database(DatabaseSource)` talks to a database server directly:
+
+```rust
+pub struct DatabaseSource { pub engine: DatabaseEngine /* Postgres | MySql (also MariaDB) | SqlServer */,
+    pub host: String, pub port: Option<u16> /* None: the engine's own */, pub database: String,
+    pub user: DatabaseUser /* Fixed(String) | AskEachPerson */, pub password: String /* NAME of the secret */,
+    pub encryption: Encryption /* Verified (default) | ServerCertificate(asset path) | Off, only for this computer or a private address */,
+    pub schema: String, pub table: String /* rows are listed, added, changed and deleted here */,
+    pub read_only: bool, pub queries: Vec<DatabaseQuery>, pub extra: Extra }
+pub struct DatabaseQuery { pub name: String, pub sql: String /* with :name parameters */,
+    pub parameters: Vec<QueryParameter { name, value: formula or text }>, pub changes_data: bool, pub extra: Extra }
+```
+
+The password is never in the project; it is asked for and kept in the keychain,
+like the secret of a header. Values always travel as bound parameters. Names of
+tables and columns come from the project, are checked and quoted for the engine.
+Lists are read page by page with search, filter and sort done by the server when
+they can be translated, otherwise in memory with a stated limit. A query that is
+not marked `changes_data` runs in a read-only transaction where the engine has
+one. The Studio warns that everyone who has the application can use the database
+with this user's rights, and suggests a user with few rights or a web service.
+
 A header is a text or a **secret** (`{"secret": "api key", "prefix": "Bearer "}`);
 the project holds only the name of the secret. The value is asked from the person
 who uses the application and kept in the system's keychain. Only headers can be
@@ -349,6 +372,36 @@ chosen. Everything except `.dmg` and signing works on every system.
 `scripts/build-runtimes.sh` builds the players on a developer's Mac (cargo,
 cargo-xwin, Docker); `.github/workflows/runtimes.yml` builds all six on native
 runners and publishes them with checksums.
+
+## `studio-assistant`
+
+The user describes an application or a change ("add a page with our suppliers and
+a form to add one"); the assistant proposes changes, the Studio shows them on the
+canvas, and nothing is kept until the user accepts. Accepting is one undo step.
+
+- **Service.** The user chooses it: any service that speaks the widely used
+  chat-completions protocol (`POST {address}/chat/completions`, with tools, and
+  `GET {address}/models`), including one that runs on the same computer, for
+  example Ollama. The address, the model and the key are the user's own. The key
+  is kept in the keychain, never in a project, a log or an error text, and goes
+  only to that address, over HTTPS or to this computer.
+- **What is sent** is shown before the first request and on demand: the request,
+  the structure of the project and the names of fields. Never: secrets, rows
+  of real data, sample rows (unless allowed), pictures or paths on this computer.
+- **How.** The model works with a few tools: look at a page, look up a component
+  in the catalog, propose edits, ask the user a question. Proposed edits are
+  parsed strictly, applied to a copy with `Editor`, and checked with `check()`;
+  errors go back to the model a limited number of times. The answer can only
+  become `Edit`s: no code runs, nothing is fetched, no file is written. Text
+  inside the project or from a service is data, never an instruction.
+- Requests stream, can be stopped, and have limits on size, time and rounds.
+
+```rust
+pub trait Service { fn chat(&self, request: &ChatRequest, on: &mut dyn FnMut(ChatEvent)) -> Result<ChatAnswer, ServiceError>; }
+pub fn propose(service: &dyn Service, project: &Project, ask: &Ask, stop: &Cancel,
+    on: &mut dyn FnMut(Step)) -> Result<Proposal, AssistError>;
+pub struct Proposal { pub edits: Vec<Edit>, pub summary: String, pub changes: Vec<String>, pub problems: Vec<Problem>, pub question: Option<String> }
+```
 
 ## `silka-studio`
 
